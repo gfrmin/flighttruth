@@ -77,6 +77,16 @@ binds to `127.0.0.1` by default. To reach it from your phone, bind it to an addr
 reach, such as a VPN or tailnet interface, or put it behind an authenticating proxy. Don't
 expose it to the internet.
 
+The server also takes changes and paid lookups only from its own page, so another site open in
+your browser can't make them for you:
+
+- Adding, polling and stopping a trip, a flight lookup and a route search are `POST`s (or a
+  `DELETE`) with a JSON body. No `GET` reaches a paid source.
+- Their `Origin` must be exactly the page's own origin: that of `FLIGHTTRUTH_URL`, or
+  `http://HOST:PORT` when it is unset. Anything else, a missing `Origin` included, gets 403.
+- Every request, reads too, must carry that origin's host in `Host`, else 421. So open the page
+  at exactly that address: with the defaults, `http://127.0.0.1:3000`, not `localhost`.
+
 Your ntfy topic works like a password: anyone who knows it can read your pushes.
 
 ## Setup
@@ -87,7 +97,7 @@ You need Node.js 24 or newer (it uses the built-in `node:sqlite`).
 git clone <this repo> flighttruth && cd flighttruth
 npm ci
 cp .env.example .env      # then fill in what you use; everything is optional
-npm start                 # http://127.0.0.1:3000
+npm start                 # open http://127.0.0.1:3000 (not localhost: see Security model)
 ```
 
 Open the page, enter flight numbers and a date, and subscribe to your `NTFY_TOPIC` in the ntfy

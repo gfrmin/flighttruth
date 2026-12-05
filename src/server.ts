@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { lookupFlight } from './lookupFlight.js';
-import { searchRoutes } from './routeSearch.js';
+import { searchRoutes, type RouteSearchOptions } from './routeSearch.js';
 import { buildSources, missingSourceWarnings } from './sources/index.js';
 import { openStore, type Store } from './store.js';
 import { parseTripInput } from './tripInput.js';
@@ -15,14 +15,21 @@ import { sendNtfy } from './alerts.js';
 import type { LookupType, SourceFetcher } from './types.js';
 import { placeNames } from './airports.js';
 import { createTripUpdates, type TripUpdates } from './tripUpdates.js';
+import { pageGuard, pageOrigin, resolveHost, resolvePort } from './pageGuard.js';
 
 export interface AppDeps {
+  /** The page's own origin (see pageOrigin): the only one whose requests may change or look up. */
+  origin: string;
   store?: Store;
   pollNow?: (tripId: number) => Promise<void>;
   /** Shared with the poller so throttled API sources reuse one quota-saving memory. */
   sources?: SourceFetcher[];
   /** Saved-state notices the poller publishes; the trip page listens through /events. */
   updates?: TripUpdates;
+  /** The paid route search behind /api/routes; defaults to the FlightStats scrape. */
+  routeSearch?: RouteSearchOptions['search'];
+  /** Where lookups and route searches are cached; defaults to ./cache. */
+  cacheDir?: string;
 }
 
 const HEARTBEAT_MS = 25_000;
@@ -106,8 +113,11 @@ function tripsRouter({ store, pollNow, updates }: AppDeps): express.Router {
   return router;
 }
 
-export function createApp(deps: AppDeps = {}) {
+const asString = (v: unknown) => (typeof v === 'string' ? v : undefined);
+
+export function createApp(deps: AppDeps) {
   const app = express();
+  app.use(pageGuard(deps.origin));
   app.use(express.static('public'));
   app.use(express.json());
   app.use('/api/trips', tripsRouter(deps));
@@ -116,11 +126,16 @@ export function createApp(deps: AppDeps = {}) {
     res.json({ ok: true });
   });
 
-  app.get('/api/flight', async (req, res) => {
-    const type = req.query.type;
-    const queryValue = req.query.query;
-    const date = req.query.date;
-    const refresh = req.query.refresh === 'true';
+  // Lookups can reach paid sources, so they are POSTs that only the page itself can make.
+  app.get(['/api/flight', '/api/routes'], (_req, res) => {
+    res.set('Allow', 'POST').status(405).json({ error: 'use POST with a JSON body' });
+  });
+
+  app.post('/api/flight', async (req, res) => {
+    const type = req.body?.type;
+    const queryValue = asString(req.body?.query);
+    const date = asString(req.body?.date);
+    const refresh = req.body?.refresh === true;
 
     if ((type !== 'number' && type !== 'tail') || typeof queryValue !== 'string' || typeof date !== 'string') {
       res.status(400).json({ error: 'type must be "number" or "tail"; query and date are required' });
@@ -130,7 +145,7 @@ export function createApp(deps: AppDeps = {}) {
     const result = await lookupFlight(
       { type: type as LookupType, query: queryValue, date },
       deps.sources ?? buildSources(process.env),
-      { forceRefresh: refresh }
+      { forceRefresh: refresh, cacheDir: deps.cacheDir }
     );
 
     const allFailed = result.sourceResults.every((r) => r.error);
@@ -142,18 +157,21 @@ export function createApp(deps: AppDeps = {}) {
     res.json(result);
   });
 
-  app.get('/api/routes', async (req, res) => {
-    const origin = req.query.origin;
-    const destination = req.query.destination;
-    const date = req.query.date;
-    const refresh = req.query.refresh === 'true';
+  app.post('/api/routes', async (req, res) => {
+    const origin = asString(req.body?.origin);
+    const destination = asString(req.body?.destination);
+    const date = asString(req.body?.date);
+    const refresh = req.body?.refresh === true;
 
     if (typeof origin !== 'string' || typeof destination !== 'string' || typeof date !== 'string') {
       res.status(400).json({ error: 'origin, destination, and date are required' });
       return;
     }
 
-    const result = await searchRoutes({ origin, destination, date }, { forceRefresh: refresh });
+    const result = await searchRoutes(
+      { origin, destination, date },
+      { forceRefresh: refresh, cacheDir: deps.cacheDir, search: deps.routeSearch }
+    );
     if (result.error && result.candidates.length === 0) {
       res.status(502).json({ error: result.error, result });
       return;
@@ -163,13 +181,6 @@ export function createApp(deps: AppDeps = {}) {
   });
 
   return app;
-}
-
-/** Bind address. An empty HOST would make listen() bind every interface, so it is an error. */
-export function resolveHost(host: string | undefined): string {
-  if (host === undefined) return '127.0.0.1';
-  if (host.trim() === '') throw new Error('HOST is set but empty; refusing to bind every interface');
-  return host;
 }
 
 
@@ -198,10 +209,11 @@ function main() {
   };
   const poller = createTripPoller(deps);
   const host = resolveHost(process.env.HOST);
+  const port = resolvePort(process.env.PORT);
+  const origin = pageOrigin(process.env);
   poller.start();
-  const port = process.env.PORT ? Number(process.env.PORT) : 3000;
-  createApp({ store, pollNow: poller.pollNow, sources, updates }).listen(port, host, () => {
-    console.log(`flighttruth listening on http://${host}:${port}`);
+  createApp({ origin, store, pollNow: poller.pollNow, sources, updates }).listen(port, host, () => {
+    console.log(`flighttruth listening on http://${host}:${port}; the page's own origin is ${origin}`);
   });
 }
 

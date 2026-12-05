@@ -1,3 +1,5 @@
+import { postJson } from './dom.js';
+
 const form = document.getElementById('search-form');
 const resultsSection = document.getElementById('results');
 const summaryEl = document.getElementById('summary');
@@ -30,8 +32,7 @@ async function runLookup(refresh) {
   errorEl.hidden = true;
   resultsSection.hidden = true;
 
-  const params = new URLSearchParams({ ...lastQuery, refresh: String(refresh) });
-  const res = await fetch(`/api/flight?${params}`);
+  const res = await postJson('/api/flight', { ...lastQuery, refresh });
   const data = await res.json();
 
   if (!res.ok) {
@@ -130,12 +131,11 @@ routeForm.addEventListener('submit', async (event) => {
   routeErrorEl.hidden = true;
   routeResultsEl.hidden = true;
 
-  const params = new URLSearchParams({
+  const res = await postJson('/api/routes', {
     origin: document.getElementById('route-origin').value.trim(),
     destination: document.getElementById('route-destination').value.trim(),
     date: document.getElementById('route-date').value,
   });
-  const res = await fetch(`/api/routes?${params}`);
   const data = await res.json();
 
   if (!res.ok) {
