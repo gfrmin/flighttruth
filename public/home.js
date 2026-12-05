@@ -1,5 +1,5 @@
 import { headline, unreachable } from './tripText.js';
-import { el, fetchOrReport } from './dom.js';
+import { el, fetchOrReport, postJson } from './dom.js';
 
 const shortDate = (iso) =>
   new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(`${iso}T00:00:00Z`));
@@ -34,10 +34,9 @@ document.getElementById('add-trip').addEventListener('submit', async (e) => {
   e.preventDefault();
   const errorEl = document.getElementById('add-error');
   errorEl.hidden = true;
-  const res = await fetch('/api/trips', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ input: document.getElementById('trip-input').value, label: document.getElementById('trip-label').value }),
+  const res = await postJson('/api/trips', {
+    input: document.getElementById('trip-input').value,
+    label: document.getElementById('trip-label').value,
   });
   const body = await res.json();
   if (!res.ok) {

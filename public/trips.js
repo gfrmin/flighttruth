@@ -1,6 +1,6 @@
 import { inboundSentence } from './rotationText.js';
 import { headline, connectionTone, rotationToday, progress, hhmm, lateness, ago, radioIdent, duration, itsDay, alertTime, airportsLine, unreachable, flightTime, place } from './tripText.js';
-import { el, fetchOrReport } from './dom.js';
+import { el, fetchOrReport, jsonPost } from './dom.js';
 
 const tripId = new URLSearchParams(location.search).get('id');
 
@@ -173,7 +173,7 @@ if (tripId) {
   document.getElementById('poll-now').addEventListener('click', async (e) => {
     e.target.disabled = true;
     document.getElementById('poll-status').textContent = 'Checking every source…';
-    const polled = await fetchOrReport(`/api/trips/${tripId}/poll`, { method: 'POST' }, [], unreachable);
+    const polled = await fetchOrReport(`/api/trips/${tripId}/poll`, jsonPost({}), [], unreachable);
     e.target.disabled = false;
     if (polled) await showTrip();
     else document.getElementById('poll-status').textContent = '';

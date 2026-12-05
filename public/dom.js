@@ -26,3 +26,15 @@ export async function fetchOrReport(url, options = {}, quietStatuses = [], descr
   }
   return null;
 }
+
+/**
+ * Options for a POST with a JSON body. The server takes changes and lookups only as JSON POSTs
+ * from the page's own origin, which the browser states in the Origin header of these.
+ */
+export const jsonPost = (body) => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+export const postJson = (url, body) => fetch(url, jsonPost(body));
