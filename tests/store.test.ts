@@ -135,3 +135,22 @@ describe('store', () => {
     expect(existsSync(path)).toBe(true);
   });
 });
+
+describe('the tell table', () => {
+  it('takes a database from before tells kept their content, counting old rows as put', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ft-tell-'));
+    const path = join(dir, 'old.db');
+    const old = new DatabaseSync(path);
+    old.exec("CREATE TABLE tell (id TEXT PRIMARY KEY, slot TEXT NOT NULL, put_at TEXT NOT NULL, withdrawn_at TEXT); INSERT INTO tell VALUES ('change.0000000000000001', 't1:conn0', '2026-10-10T08:00:00Z', NULL);");
+    old.close();
+    const store = openStore(path);
+    store.recordTell('t1:conn0', 'change.0000000000000002', '{"title":"t"}', 't1:conn0:ok:60', null);
+    store.recordTell('t1:conn0', 'change.0000000000000003', '{"title":"u"}', 't1:conn0:ok:60', null);
+    expect(store.unsettledTells('t1:conn0')).toEqual([
+      { id: 'change.0000000000000001', slot: 't1:conn0', content: null, put: true, newest: false, dedupeKey: null, ringsUntil: null },
+      { id: 'change.0000000000000002', slot: 't1:conn0', content: '{"title":"t"}', put: false, newest: true, dedupeKey: 't1:conn0:ok:60', ringsUntil: null },
+    ]);
+    store.close();
+    rmSync(dir, { recursive: true });
+  });
+});

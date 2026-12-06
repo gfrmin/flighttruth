@@ -8,25 +8,39 @@
 
 import type { AlertEvent } from './alerts.js';
 import { airportTimezone } from './airports.js';
-import { ident, LIMITS, plain, type Inbox, type Tell } from './inbox.js';
+import { ident, LIMITS, plain, Refused, type Inbox, type Tell } from './inbox.js';
 import type { Store, Trip } from './store.js';
-import { localDate } from './time.js';
+import { localDate, localToUtc } from './time.js';
 import type { TripView } from './trip.js';
 
 const zoneOf = (airport: string | null | undefined): string => (airport && airportTimezone(airport)) || 'UTC';
 
+const dayAfter = (date: string): string => new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+/** The instant `date` ends in `tz`. */
+const endOfDay = (date: string, tz: string): number => Date.parse(localToUtc(dayAfter(date), '00:00', tz));
+
 /**
- * Whether `now` falls on a day the owner travels on this trip: some leg leaves today where it
- * leaves from, or lands today where it lands (an overnight leg).
+ * When the travel day `now` falls on ends, or null when `now` is not on a day the owner travels
+ * on this trip. A travel day is one on which some leg leaves, by the clock where it leaves, or
+ * lands, by the clock where it lands (an overnight leg).
  */
-export function isTravelDay(trip: Trip, view: TripView | null, now: Date): boolean {
-  return trip.legs.some((leg) => {
+export function travelDayEnds(trip: Trip, view: TripView | null, now: Date): Date | null {
+  const ends = trip.legs.flatMap((leg) => {
     const seen = view?.legs[leg.seq];
-    if (leg.date === localDate(now, zoneOf(seen?.origin))) return true;
+    const from = zoneOf(seen?.origin);
+    const to = zoneOf(seen?.destination);
     const lands = seen?.arrival.best ?? seen?.arrival.scheduled;
-    return !!lands && localDate(lands.utc, zoneOf(seen?.destination)) === localDate(now, zoneOf(seen?.destination));
+    const landsOn = lands ? localDate(lands.utc, to) : null;
+    return [
+      ...(leg.date === localDate(now, from) ? [endOfDay(leg.date, from)] : []),
+      ...(landsOn && landsOn === localDate(now, to) ? [endOfDay(landsOn, to)] : []),
+    ];
   });
+  return ends.length > 0 ? new Date(Math.max(...ends)) : null;
 }
+
+/** Whether `now` falls on a day the owner travels on this trip (see travelDayEnds). */
+export const isTravelDay = (trip: Trip, view: TripView | null, now: Date): boolean => travelDayEnds(trip, view, now) !== null;
 
 export interface TellContext {
   trip: Trip;
@@ -53,26 +67,81 @@ export function tellOf(event: AlertEvent, { trip, view, now, baseUrl }: TellCont
 
 export type Notify = (event: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
 
+type TellStore = Pick<Store, 'recordTell' | 'restateTell' | 'unsettledTells' | 'markTellPut' | 'markTellWithdrawn'>;
+
+/** Statuses that say the tell itself can never be taken: it is set aside, not tried again. */
+const NEVER_TAKEN = new Set([400, 413]);
+
 /**
- * Puts each event's tell, then withdraws every earlier tell in its slot. The tell's id is written
- * down before the put, so a put that reached the inbox but whose answer was lost is still
- * withdrawn by the next change in its slot. Throws when the inbox could not be reached, so the
- * poller leaves the event unsent and raises it again on its next poll.
+ * Brings the inbox in line with the tells written down, for one slot or all:
+ * 1. A newest tell that has not gone through and was urgent for a travel day now over is written
+ *    again without `urgent` (a new id, newer in its slot), so a late tell does not ring.
+ * 2. The newest tell of each slot that has not gone through is put. An earlier tell that never
+ *    went through is never put, so a replaced urgent tell does not ring either.
+ * 3. Every earlier tell of a slot whose newest is in is withdrawn. This also withdraws a tell
+ *    whose put reached the inbox though its answer was lost, so a slot ends with one tell open.
+ * A 400 or 413 sets the tell aside, said once. Anything else the inbox answers, or no answer,
+ * throws and leaves the rest for the next poll, which says it again.
  */
-export function inboxNotify(
+async function settleTells(inbox: Inbox, store: TellStore, now: Date, log: (msg: string) => void, slot?: string): Promise<void> {
+  for (const t of store.unsettledTells(slot).filter((t) => t.newest && !t.put && t.ringsUntil && now.getTime() >= Date.parse(t.ringsUntil))) {
+    const { urgent: _urgent, ...calm } = JSON.parse(t.content!) as Tell;
+    store.restateTell(t, ident('change', calm), JSON.stringify(calm));
+  }
+  for (const t of store.unsettledTells(slot).filter((t) => t.newest && !t.put)) {
+    try {
+      await inbox.put(t.id, JSON.parse(t.content!) as Tell);
+      store.markTellPut(t.id);
+    } catch (err) {
+      if (!(err instanceof Refused && NEVER_TAKEN.has(err.status))) throw err;
+      log(`inbox refused tell ${t.id} (${err.message}); setting it aside`);
+      store.markTellWithdrawn(t.id);
+    }
+  }
+  const settled = store.unsettledTells(slot);
+  const putNewest = new Set(settled.filter((t) => t.newest && t.put).map((t) => t.slot));
+  for (const t of settled.filter((t) => !t.newest && putNewest.has(t.slot))) {
+    await inbox.withdraw(t.id);
+    store.markTellWithdrawn(t.id);
+  }
+}
+
+export interface Teller {
+  /** Writes the event's tell down and settles its slot; throws when the inbox could not be reached. */
+  notify: Notify;
+  /** Settles every slot: what failed earlier is put or withdrawn now. Run once per poll. */
+  settle: () => Promise<void>;
+}
+
+/**
+ * Each event's tell is written down (id, slot, content, when its urgency lapses) before anything
+ * is sent, then its slot is settled. An event raised again keeps the tell first written for it.
+ * A put or withdrawal that fails is retried by `settle` on the next poll, so an event raised only
+ * by a change (a swap, a connection OK again) is not lost with the poll that saw it. A put that
+ * reached the inbox but whose answer was lost is put again: the same content under the same id
+ * is a no-op there. Settling runs one at a time, so two polls never put or withdraw at once.
+ */
+export function inboxTeller(
   inbox: Inbox,
-  store: Pick<Store, 'recordTell' | 'liveTells' | 'markTellWithdrawn'>,
+  store: TellStore,
   now: () => Date,
   baseUrl: string | null,
-): Notify {
-  return async (event, trip, view) => {
-    const tell = tellOf(event, { trip, view, now: now(), baseUrl });
-    const id = ident('change', tell);
-    store.recordTell(event.slot, id);
-    await inbox.put(id, tell);
-    for (const earlier of store.liveTells(event.slot).filter((t) => t !== id)) {
-      await inbox.withdraw(earlier);
-      store.markTellWithdrawn(earlier);
-    }
+  log: (msg: string) => void = () => {},
+): Teller {
+  let queue: Promise<unknown> = Promise.resolve();
+  const oneAtATime = (slot?: string): Promise<void> => {
+    const run = queue.then(() => settleTells(inbox, store, now(), log, slot));
+    queue = run.catch(() => {});
+    return run;
+  };
+  return {
+    async notify(event, trip, view) {
+      const at = now();
+      const tell = tellOf(event, { trip, view, now: at, baseUrl });
+      const ringsUntil = tell.urgent ? travelDayEnds(trip, view, at)?.toISOString() ?? null : null;
+      store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey, ringsUntil);
+      await oneAtATime(event.slot);
+    },
+    settle: () => oneAtATime(),
   };
 }

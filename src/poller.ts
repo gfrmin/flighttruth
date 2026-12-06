@@ -10,6 +10,8 @@ import type { EnrichInput, LegExtras } from './enrich.js';
 export interface PollerDeps {
   store: Store;
   lookup: (q: FlightQuery) => Promise<FlightLookupResult>;
+  /** Retries what earlier polls could not tell (src/tells.ts); run once per poll. */
+  settle?: () => Promise<void>;
   /** Tells the owner of an event (src/tells.ts); throws when it could not, so the event is raised again. */
   notify: (e: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
   now: () => Date;
@@ -235,6 +237,12 @@ export async function pollTrip(trip: Trip, deps: PollerDeps): Promise<TripView> 
     } catch (err) {
       deps.log(`trip ${trip.id}: notify ${event.dedupeKey} failed: ${(err as Error).message}`);
     }
+  }
+
+  try {
+    await deps.settle?.();
+  } catch (err) {
+    deps.log(`trip ${trip.id}: settling tells failed: ${(err as Error).message}`);
   }
 
   const next = nextPollAt(trip, view, deps.now());
