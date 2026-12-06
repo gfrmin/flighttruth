@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { diffTripViews, sendNtfy, type AlertEvent } from '../src/alerts.js';
+import { diffTripViews } from '../src/alerts.js';
 import { deriveTripView, type LegSnapshot } from '../src/trip.js';
 
 const emptyLeg = (flightNumber: string): LegSnapshot => ({
@@ -31,13 +31,13 @@ describe('diffTripViews', () => {
     expect(events).toHaveLength(1);
     expect(events[0].dedupeKey).toBe('t1:EY101:tail:A6-XAA');
     expect(events[0].message).toContain('A6-XAA');
-    expect(events[0].priority).toBe(3);
+    expect(events[0]).toMatchObject({ slot: 't1:EY101@2026-10-10:tail', pressing: false });
   });
 
-  it('raises priority for an aircraft swap', () => {
+  it('announces an aircraft swap in the same slot, not pressing', () => {
     const events = diffTripViews(1, view({ ...legA, tailNumber: 'A6-XAA' }), view({ ...legA, tailNumber: 'A6-XCC' }));
-    expect(events.map((e) => e.priority)).toEqual([4]);
-    expect(events[0].dedupeKey).toBe('t1:EY101:tail:A6-XCC');
+    expect(events.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY101:tail:A6-XCC', 't1:EY101@2026-10-10:tail', false]]);
+    expect(events[0].title).toBe('EY101 aircraft swapped');
   });
 
   it('reports a departure in local time with its delay', () => {
@@ -78,51 +78,57 @@ describe('diffTripViews', () => {
     expect(first[0].message).toBe('EY102 now expected HKG 09:20 Sun 11 Oct (20 min late)');
     expect(diffTripViews(1, late('2026-10-11T01:20:00.000Z'), late('2026-10-11T01:25:00.000Z'))).toEqual([]);
     expect(diffTripViews(1, view(legA), late('2026-10-11T01:05:00.000Z'))).toEqual([]);
+    expect(first[0]).toMatchObject({ slot: 't1:EY102@2026-10-10:eta', pressing: false });
+  });
+
+  it('reports a moved departure once per 15-minute step, as pressing', () => {
+    const late = (etd: string) => view(legA, { ...legB, estimatedDeparture: etd });
+    const first = diffTripViews(1, view(legA), late('2026-10-10T17:40:00.000Z'));
+    expect(first.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY102:etd:2026-10-10T17:30', 't1:EY102@2026-10-10:etd', true]]);
+    expect(first[0].title).toBe('EY102 departure moved');
+    expect(first[0].message).toBe('EY102 now expected to leave AUH 21:40 Sat 10 Oct (30 min late)');
+    expect(diffTripViews(1, late('2026-10-10T17:40:00.000Z'), late('2026-10-10T17:44:00.000Z'))).toEqual([]);
+    expect(diffTripViews(1, view(legA), late('2026-10-10T17:20:00.000Z'))).toEqual([]);
+    const later = diffTripViews(1, late('2026-10-10T17:40:00.000Z'), late('2026-10-10T18:10:00.000Z'));
+    expect(later.map((e) => e.slot)).toEqual(['t1:EY102@2026-10-10:etd']);
+  });
+
+  it('reports no moved departure once the leg is off the ground', () => {
+    const gone = { ...legB, actualDeparture: '2026-10-10T17:50:00.000Z', estimatedDeparture: '2026-10-10T17:50:00.000Z' };
+    expect(diffTripViews(1, view(legA), view(legA, gone)).some((e) => e.slot.endsWith(':etd'))).toBe(false);
   });
 
   it('warns when the connection becomes tight, and when it recovers', () => {
     const tight = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z' });
     const ok = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z' });
     const risk = diffTripViews(1, ok, tight).find((e) => e.dedupeKey.startsWith('t1:conn0:risk'))!;
-    expect(risk.priority).toBe(4);
-    expect(risk.dedupeKey).toBe('t1:conn0:risk:30');
-    expect(diffTripViews(1, tight, ok).some((e) => e.dedupeKey.startsWith('t1:conn0:ok'))).toBe(true);
+    expect(risk).toMatchObject({ dedupeKey: 't1:conn0:risk:30', slot: 't1:conn0', pressing: true });
+    const recovered = diffTripViews(1, tight, ok).find((e) => e.dedupeKey.startsWith('t1:conn0:ok'))!;
+    expect(recovered).toMatchObject({ slot: 't1:conn0', pressing: false });
   });
 
-  it('pushes a cancellation at high priority', () => {
+  it('reports a cancellation as pressing', () => {
     const events = diffTripViews(1, view(legA), view({ ...legA, status: 'Cancelled' }));
-    expect(events.map((e) => [e.dedupeKey, e.priority])).toEqual([['t1:EY101:status:cancelled', 4]]);
+    expect(events.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY101:status:cancelled', 't1:EY101@2026-10-10:cancelled', true]]);
   });
 
-  it('pushes a diversion at high priority', () => {
+  it('reports a diversion as pressing', () => {
     const events = diffTripViews(1, view(legA), view({ ...legA, status: 'Diverted' }));
-    expect(events.map((e) => e.dedupeKey)).toContain('t1:EY101:status:diverted');
+    expect(events.find((e) => e.dedupeKey === 't1:EY101:status:diverted')).toMatchObject({ pressing: true });
+  });
+
+  it('marks only cancelled, diverted, a tight connection and a moved departure as pressing', () => {
+    const before = view(legA, legB);
+    const after = view(
+      { ...legA, tailNumber: 'A6-XCC', actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z', status: 'Diverted' },
+      { ...legB, tailNumber: 'A6-XDD', status: 'Cancelled', estimatedDeparture: '2026-10-10T16:40:00.000Z', estimatedArrival: '2026-10-11T02:00:00.000Z' },
+    );
+    const pressing = diffTripViews(1, before, after).filter((e) => e.pressing).map((e) => e.slot.split(':').at(-1)).sort();
+    expect(pressing).toEqual(['cancelled', 'conn0', 'diverted', 'etd']);
   });
 
   it('emits nothing when nothing changed', () => {
     const v = view({ ...legA, tailNumber: 'A6-XAA' });
     expect(diffTripViews(1, v, v)).toEqual([]);
-  });
-});
-
-describe('sendNtfy', () => {
-  const event: AlertEvent = { dedupeKey: 'k', title: 'EY101 departed', message: 'EY101 departed TLV', priority: 4 };
-
-  it('posts the message with title, priority and click headers', async () => {
-    const calls: { url: string; init: RequestInit }[] = [];
-    const fakeFetch = (async (url: string, init: RequestInit) => {
-      calls.push({ url, init });
-      return new Response('ok', { status: 200 });
-    }) as unknown as typeof fetch;
-    await sendNtfy('topic', event, 'http://localhost:3917/trips.html?id=1', fakeFetch);
-    expect(calls[0].url).toBe('https://ntfy.sh/topic');
-    expect(calls[0].init.method).toBe('POST');
-    expect(calls[0].init.body).toBe('EY101 departed TLV');
-    expect(calls[0].init.headers).toMatchObject({ Title: 'EY101 departed', Priority: '4', Click: 'http://localhost:3917/trips.html?id=1' });
-  });
-
-  it('rejects on a non-2xx response', async () => {
-    const fakeFetch = (async () => new Response('nope', { status: 500 })) as unknown as typeof fetch;
-    await expect(sendNtfy('topic', event, null, fakeFetch)).rejects.toThrow(/500/);
   });
 });

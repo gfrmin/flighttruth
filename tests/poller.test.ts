@@ -267,7 +267,7 @@ describe('pollTrip blind-leg alerts', () => {
     await pollTrip(store.getTrip(trip.id)!, deps);
     const blind = sent.filter((e) => e.dedupeKey.endsWith(':blind'));
     expect(blind).toHaveLength(1);
-    expect(blind[0]).toMatchObject({ dedupeKey: 't1:EY102:2026-10-10:blind', priority: 4 });
+    expect(blind[0]).toMatchObject({ dedupeKey: 't1:EY102:2026-10-10:blind', slot: 't1:EY102@2026-10-10:blind', pressing: false });
     expect(blind[0].message).toContain('aeroapi: HTTP 401');
     store.close();
   });

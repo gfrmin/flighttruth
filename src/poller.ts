@@ -3,14 +3,15 @@ import type { FlightLookupResult } from './lookupFlight.js';
 import type { FlightQuery } from './types.js';
 import { airportTimezone } from './airports.js';
 import { deriveTripView, snapshotFromLookup, type LegSnapshot, type TripView } from './trip.js';
-import { diffTripViews, type AlertEvent } from './alerts.js';
+import { diffTripViews, legSlot, type AlertEvent } from './alerts.js';
 import type { CallsignLookup, LivePosition, PositionLookup } from './livePosition.js';
 import type { EnrichInput, LegExtras } from './enrich.js';
 
 export interface PollerDeps {
   store: Store;
   lookup: (q: FlightQuery) => Promise<FlightLookupResult>;
-  notify: (e: AlertEvent, tripId: number) => Promise<void>;
+  /** Tells the owner of an event (src/tells.ts); throws when it could not, so the event is raised again. */
+  notify: (e: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
   now: () => Date;
   log: (msg: string) => void;
   /** Live position by registration; optional so polling works without it. */
@@ -76,7 +77,7 @@ const hasAnyData = ({ flightNumber: _f, date: _d, codeshares: _c, extras: _e, po
   Object.values(fields).some((v) => v != null);
 
 // Events from the change since last poll, plus every event the current state implies on its
-// own: the second set re-raises anything whose push failed earlier (the alert table dedupes).
+// own: the second set re-raises anything whose tell failed earlier (the alert table dedupes).
 // On a key clash the change-based event wins, since it has the better wording ("swapped").
 function pendingEvents(trip: Trip, view: TripView): AlertEvent[] {
   const byKey = new Map<string, AlertEvent>();
@@ -174,9 +175,10 @@ function inboundEvents(trip: Trip, view: TripView): AlertEvent[] {
     const late = inbound.arrivalDelay != null && inbound.arrivalDelay > 5 ? ` (${inbound.arrivalDelay} min late)` : '';
     return [{
       dedupeKey: `t${trip.id}:${leg.flightNumber}:${leg.date}:inbound-tight:${inbound.flight}`,
+      slot: legSlot(trip.id, leg, 'inbound-tight'),
       title: `${leg.flightNumber}'s plane is running tight`,
       message: `${leg.tailNumber ?? 'The plane'} ${lands}${late} on ${inbound.flight ?? 'its previous flight'} from ${inbound.origin ?? '?'}: ${rot.turnMinutes} min to turn around before ${leg.flightNumber}, needs about ${rot.minTurnMinutes}. Expect a late departure.`,
-      priority: 4,
+      pressing: false,
     }];
   });
 }
@@ -204,13 +206,14 @@ function blindEvent(trip: Trip, leg: TripLeg, poll: LegPoll, now: Date): AlertEv
   if (now.getTime() < day - DAY || now.getTime() >= day + 2 * DAY) return [];
   return [{
     dedupeKey: `t${trip.id}:${leg.flightNumber}:${leg.date}:blind`,
+    slot: legSlot(trip.id, leg, 'blind'),
     title: `No data on ${leg.flightNumber}`,
     message: `flighttruth can't see ${leg.flightNumber} on ${leg.date}: ${poll.blindBecause}`,
-    priority: 4,
+    pressing: false,
   }];
 }
 
-// A milestone older than this is history, not news: it is marked sent without a push (e.g. a
+// A milestone older than this is history, not news: it is marked sent without a tell (e.g. a
 // trip added mid-journey, or a view saved before that milestone was tracked).
 const STALE_EVENT_MS = 2 * HOUR;
 
@@ -227,7 +230,7 @@ export async function pollTrip(trip: Trip, deps: PollerDeps): Promise<TripView> 
       continue;
     }
     try {
-      await deps.notify(event, trip.id);
+      await deps.notify(event, trip, view);
       deps.store.recordAlert(event, true);
     } catch (err) {
       deps.log(`trip ${trip.id}: notify ${event.dedupeKey} failed: ${(err as Error).message}`);

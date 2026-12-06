@@ -1,14 +1,14 @@
 # flighttruth
 
 A self-hosted flight-status cross-checker. It watches a few trips, asks many sources, reconciles
-what they say, and pushes changes to ntfy. README.md covers what it does and how it is laid out.
+what they say, and tells the owner of changes through their inbox (`src/tells.ts`). README.md covers what it does and how it is laid out.
 
 ## This repo is public
 
 Never commit personal data:
 - real trips or itineraries;
 - names, hostnames or addresses;
-- ntfy topics or API keys;
+- inbox addresses, tokens or API keys;
 - screenshots of real trips.
 
 Tests and fixtures use invented flights, or trimmed captures of public flight pages that say

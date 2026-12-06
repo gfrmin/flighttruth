@@ -5,6 +5,10 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now flighttruth.service
 # Settings and API keys come from the gitignored .env in the repo root (see .env.example).
+# With INBOX_URL set, the inbox token comes from the credential inbox_token, never from .env. Give
+# it in a drop-in that names the file holding the token (one line):
+#   [Service]
+#   LoadCredential=inbox_token:/path/to/the/token
 # The server binds 127.0.0.1 unless HOST is set: keep it that way, or set HOST in a drop-in to an
 # address only you can reach (a VPN interface), never a public one -- the API has no auth and
 # adding a trip triggers paid scrapes. ExecStart assumes the repo is at %h/git/flighttruth.
