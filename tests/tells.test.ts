@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { diffTripViews, type AlertEvent } from '../src/alerts.js';
 import { createInbox, type State } from '../src/inbox.js';
 import { openStore, type Store, type Trip } from '../src/store.js';
-import { inboxNotify, isTravelDay, tellOf } from '../src/tells.js';
+import { inboxTeller, isTravelDay, tellOf } from '../src/tells.js';
 import { ownerNotify } from '../src/server.js';
 import { pollTrip, type PollerDeps } from '../src/poller.js';
 import { deriveTripView, type LegSnapshot, type TripView } from '../src/trip.js';
@@ -49,9 +49,11 @@ function stubInbox() {
   const items = new Map<string, { content: string; state: State }>();
   const calls: { method: string; id: string }[] = [];
   let lose = false;
+  let refuse = new Set<string>();
   const fetchImpl = (async (url: string, init: RequestInit) => {
     const id = decodeURIComponent(url.split('/v1/items/')[1]);
     calls.push({ method: init.method!, id });
+    if (refuse.has(init.method!)) throw new TypeError('fetch failed'); // the inbox never saw it
     const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status });
     const have = items.get(id);
     let answer: Response;
@@ -72,6 +74,8 @@ function stubInbox() {
     inbox: createInbox('https://inbox.example:6170', 'tok', fetchImpl),
     items, calls,
     loseAnswers: (on: boolean) => { lose = on; },
+    /** The inbox cannot be reached for these methods, and acts on none of them. */
+    down: (...methods: string[]) => { refuse = new Set(methods); },
     sent: (id: string) => JSON.parse(items.get(id)!.content),
   };
 }
@@ -86,7 +90,7 @@ function setup(now: Date, baseUrl: string | null = null) {
   store = openStore(':memory:');
   const trip = store.addTrip('Hong Kong', [{ flightNumber: 'EY101', date: '2026-10-10' }, { flightNumber: 'EY102', date: '2026-10-10' }]);
   const stub = stubInbox();
-  return { trip, stub, notify: inboxNotify(stub.inbox, store, () => now, baseUrl) };
+  return { trip, stub, ...inboxTeller(stub.inbox, store, () => now, baseUrl) };
 }
 
 describe('a flight change as a tell', () => {
@@ -196,7 +200,7 @@ describe('a later change of the same kind', () => {
     stub.items.values().next().value!.state = 'seen';
     await notify(diffTripViews(1, eta('2026-10-11T01:40:00.000Z'), eta('2026-10-11T02:10:00.000Z'))[0], trip, BASE);
     expect([...stub.items.values()].map((i) => i.state)).toEqual(['seen', 'open']);
-    expect(store.liveTells(diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0].slot)).toHaveLength(1);
+    expect(store.unsettledTells(diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0].slot)).toHaveLength(1);
   });
 });
 
@@ -210,9 +214,9 @@ describe('the poller with the inbox', () => {
   });
 
   it('leaves an event unsent while the inbox is down, and tells it once the inbox is back', async () => {
-    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
     const deps: PollerDeps = {
-      store, notify, now: () => TRAVEL_DAY, log: () => {},
+      store, notify, settle, now: () => TRAVEL_DAY, log: () => {},
       lookup: lookupOf({ EY101: legA, EY102: { ...legB, status: 'Cancelled' } }),
     };
     stub.loseAnswers(true);
@@ -224,6 +228,61 @@ describe('the poller with the inbox', () => {
     const cancelled = [...stub.items.values()].map((i) => JSON.parse(i.content)).filter((t) => t.title.endsWith('EY102 cancelled'));
     expect(cancelled).toEqual([{ title: 'Hong Kong: EY102 cancelled', body: 'EY102 AUH → HKG is reported Cancelled', urgent: true }]);
   });
+
+  // Events from a change alone (a swap, a connection OK again) are not raised again once the
+  // poll that saw the change has saved its view: what did not reach the inbox is retried anyway.
+  const polls = (sequence: Record<string, LegSnapshot>[]) => {
+    let i = 0;
+    const lookup: PollerDeps['lookup'] = async (q) => lookupOf(sequence[Math.min(i, sequence.length - 1)])(q);
+    return { lookup, next: () => { i += 1; } };
+  };
+  const tight = { EY101: { ...legA, actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z' }, EY102: legB };
+  const ok = { EY101: { ...legA, actualDeparture: '2026-10-10T13:00:00.000Z' }, EY102: legB };
+  const connTells = (stub: ReturnType<typeof stubInbox>) => [...stub.items.values()]
+    .map((i) => ({ ...JSON.parse(i.content), state: i.state }))
+    .filter((t) => t.title.includes('Connection'))
+    .map((t) => [t.title.replace('Hong Kong: ', ''), t.urgent ?? false, t.state]);
+
+  it("withdraws the tight-connection tell on a later poll when the withdrawal failed at 'OK again'", async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    const seq = polls([tight, ok]);
+    const deps: PollerDeps = { store, notify, settle, now: () => TRAVEL_DAY, log: () => {}, lookup: seq.lookup };
+    await pollTrip(trip, deps);
+    seq.next();
+    stub.down('DELETE');
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'open'], ['Connection at AUH looks OK again', false, 'open']]);
+    stub.down();
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'withdrawn'], ['Connection at AUH looks OK again', false, 'open']]);
+  });
+
+  it('puts a swap on a later poll when its put failed', async () => {
+    const { trip, stub, notify, settle } = setup(WEEK_BEFORE);
+    const seq = polls([{ EY101: legA, EY102: legB }, { EY101: { ...legA, tailNumber: 'A6-XCC' }, EY102: legB }]);
+    const deps: PollerDeps = { store, notify, settle, now: () => WEEK_BEFORE, log: () => {}, lookup: seq.lookup };
+    await pollTrip(trip, deps);
+    seq.next();
+    stub.down('PUT');
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    stub.down();
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    const titles = [...stub.items.values()].map((i) => [JSON.parse(i.content).title, i.state]);
+    expect(titles).toEqual([['Hong Kong: EY101 aircraft assigned', 'withdrawn'], ['Hong Kong: EY101 aircraft swapped', 'open']]);
+  });
+
+  it('never puts a tell that a later one in its slot replaced before it got through', async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    const seq = polls([tight, ok]);
+    const deps: PollerDeps = { store, notify, settle, now: () => TRAVEL_DAY, log: () => {}, lookup: seq.lookup };
+    stub.down('PUT');
+    await pollTrip(trip, deps);
+    seq.next();
+    stub.down();
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(connTells(stub)).toEqual([['Connection at AUH looks OK again', false, 'open']]);
+  });
 });
 
 describe('where changes go', () => {
@@ -234,7 +293,7 @@ describe('where changes go', () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
     const logged: string[] = [];
-    const notify = ownerNotify({ NTFY_TOPIC: 'left-over-topic' }, store, () => TRAVEL_DAY, null, (m) => logged.push(m));
+    const { notify } = ownerNotify({ NTFY_TOPIC: 'left-over-topic' }, store, () => TRAVEL_DAY, null, (m) => logged.push(m));
     const trip = store.addTrip('t', [{ flightNumber: 'EY102', date: '2026-10-10' }]);
     await notify(eventOf('cancelled'), trip, BASE);
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -249,7 +308,7 @@ describe('where changes go', () => {
       return new Response('{"state":"open"}', { status: 200 });
     });
     const read = (path: string) => { expect(path).toBe(join('/run/credentials/flighttruth.service', 'inbox_token')); return 'tok-from-file\n'; };
-    const notify = ownerNotify({ INBOX_URL: 'https://inbox.example:6170', CREDENTIALS_DIRECTORY: '/run/credentials/flighttruth.service' }, store, () => TRAVEL_DAY, null, quiet, read);
+    const { notify } = ownerNotify({ INBOX_URL: 'https://inbox.example:6170', CREDENTIALS_DIRECTORY: '/run/credentials/flighttruth.service' }, store, () => TRAVEL_DAY, null, quiet, read);
     const trip = store.addTrip('t', [{ flightNumber: 'EY102', date: '2026-10-10' }]);
     await notify(eventOf('cancelled'), trip, BASE);
     expect(asked).toHaveLength(1);

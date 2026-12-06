@@ -12,7 +12,7 @@ import { createEnricher } from './enrich.js';
 import { scrapeHtml } from './scrape.js';
 import { createTripPoller, type PollerDeps } from './poller.js';
 import { createInbox } from './inbox.js';
-import { inboxNotify, type Notify } from './tells.js';
+import { inboxTeller, type Teller } from './tells.js';
 import type { LookupType, SourceFetcher } from './types.js';
 import { placeNames } from './airports.js';
 import { createTripUpdates, type TripUpdates } from './tripUpdates.js';
@@ -198,12 +198,12 @@ export function ownerNotify(
   baseUrl: string | null,
   log: (msg: string) => void,
   readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
-): Notify {
+): Teller {
   const url = env.INBOX_URL;
-  if (!url) return async (e) => log(`[no INBOX_URL] ${e.title}: ${e.message}`);
+  if (!url) return { notify: async (e) => log(`[no INBOX_URL] ${e.title}: ${e.message}`), settle: async () => {} };
   const dir = env.CREDENTIALS_DIRECTORY;
   if (!dir) throw new Error(`INBOX_URL is set but there is no ${INBOX_CREDENTIAL} credential (CREDENTIALS_DIRECTORY is unset)`);
-  return inboxNotify(createInbox(url, readFile(join(dir, INBOX_CREDENTIAL))), store, now, baseUrl);
+  return inboxTeller(createInbox(url, readFile(join(dir, INBOX_CREDENTIAL))), store, now, baseUrl, log);
 }
 
 function main() {
@@ -219,7 +219,7 @@ function main() {
   const deps: PollerDeps = {
     store,
     lookup: (q) => lookupFlight(q, sources, { forceRefresh: true }),
-    notify: ownerNotify(process.env, store, now, baseUrl, log),
+    ...ownerNotify(process.env, store, now, baseUrl, log),
     now,
     log,
     position: createPositionLookup(),

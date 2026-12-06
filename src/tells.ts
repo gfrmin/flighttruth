@@ -8,7 +8,7 @@
 
 import type { AlertEvent } from './alerts.js';
 import { airportTimezone } from './airports.js';
-import { ident, LIMITS, plain, type Inbox, type Tell } from './inbox.js';
+import { ident, LIMITS, plain, Refused, type Inbox, type Tell } from './inbox.js';
 import type { Store, Trip } from './store.js';
 import { localDate } from './time.js';
 import type { TripView } from './trip.js';
@@ -53,26 +53,60 @@ export function tellOf(event: AlertEvent, { trip, view, now, baseUrl }: TellCont
 
 export type Notify = (event: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
 
+type TellStore = Pick<Store, 'recordTell' | 'unsettledTells' | 'markTellPut' | 'markTellWithdrawn'>;
+
 /**
- * Puts each event's tell, then withdraws every earlier tell in its slot. The tell's id is written
- * down before the put, so a put that reached the inbox but whose answer was lost is still
- * withdrawn by the next change in its slot. Throws when the inbox could not be reached, so the
- * poller leaves the event unsent and raises it again on its next poll.
+ * Brings the inbox in line with the tells written down: puts the newest tell of each slot that
+ * has not gone through, then withdraws every earlier tell of a slot whose newest is in. An
+ * earlier tell that never went through is never put, so a replaced urgent tell does not ring.
+ * Throws on the first call the inbox does not answer, leaving the rest for the next time.
  */
-export function inboxNotify(
+async function settleTells(inbox: Inbox, store: TellStore, log: (msg: string) => void, slot?: string): Promise<void> {
+  for (const t of store.unsettledTells(slot).filter((t) => t.newest && !t.put)) {
+    try {
+      await inbox.put(t.id, JSON.parse(t.content!) as Tell);
+      store.markTellPut(t.id);
+    } catch (err) {
+      if (!(err instanceof Refused)) throw err;
+      log(`inbox refused tell ${t.id} (${err.message}); not trying it again`);
+      store.markTellWithdrawn(t.id);
+    }
+  }
+  const settled = store.unsettledTells(slot);
+  const putNewest = new Set(settled.filter((t) => t.newest && t.put).map((t) => t.slot));
+  for (const t of settled.filter((t) => !t.newest && putNewest.has(t.slot))) {
+    await inbox.withdraw(t.id);
+    store.markTellWithdrawn(t.id);
+  }
+}
+
+export interface Teller {
+  /** Writes the event's tell down and settles its slot; throws when the inbox could not be reached. */
+  notify: Notify;
+  /** Settles every slot: what failed earlier is put or withdrawn now. Run once per poll. */
+  settle: () => Promise<void>;
+}
+
+/**
+ * Each event's tell is written down (id, slot, content) before anything is sent, then its slot
+ * is settled. An event raised again (its tell failed) keeps the tell first written for it. A put or a withdrawal that fails is retried by `settle` on the next poll, so an
+ * event raised only by a change (a swap, a connection OK again) is not lost with the poll that
+ * saw it. A put that reached the inbox but whose answer was lost is put again: the same content
+ * under the same id is a no-op there.
+ */
+export function inboxTeller(
   inbox: Inbox,
-  store: Pick<Store, 'recordTell' | 'liveTells' | 'markTellWithdrawn'>,
+  store: TellStore,
   now: () => Date,
   baseUrl: string | null,
-): Notify {
-  return async (event, trip, view) => {
-    const tell = tellOf(event, { trip, view, now: now(), baseUrl });
-    const id = ident('change', tell);
-    store.recordTell(event.slot, id);
-    await inbox.put(id, tell);
-    for (const earlier of store.liveTells(event.slot).filter((t) => t !== id)) {
-      await inbox.withdraw(earlier);
-      store.markTellWithdrawn(earlier);
-    }
+  log: (msg: string) => void = () => {},
+): Teller {
+  return {
+    async notify(event, trip, view) {
+      const tell = tellOf(event, { trip, view, now: now(), baseUrl });
+      store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey);
+      await settleTells(inbox, store, log, event.slot);
+    },
+    settle: () => settleTells(inbox, store, log),
   };
 }
