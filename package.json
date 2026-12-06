@@ -1,7 +1,7 @@
 {
   "name": "flighttruth",
   "version": "0.1.0",
-  "description": "Self-hosted flight-status cross-checker: watches your trips, reconciles many sources, pushes changes to ntfy",
+  "description": "Self-hosted flight-status cross-checker: watches your trips, reconciles many sources, tells you of changes through your inbox",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",

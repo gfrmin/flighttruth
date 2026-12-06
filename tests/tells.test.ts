@@ -1,0 +1,275 @@
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { diffTripViews, type AlertEvent } from '../src/alerts.js';
+import { createInbox, type State } from '../src/inbox.js';
+import { openStore, type Store, type Trip } from '../src/store.js';
+import { inboxNotify, isTravelDay, tellOf } from '../src/tells.js';
+import { ownerNotify } from '../src/server.js';
+import { pollTrip, type PollerDeps } from '../src/poller.js';
+import { deriveTripView, type LegSnapshot, type TripView } from '../src/trip.js';
+
+// An invented two-leg trip: TLV → AUH → HKG on 2026-10-10.
+const emptyLeg = (flightNumber: string): LegSnapshot => ({
+  flightNumber, date: '2026-10-10', origin: null, destination: null,
+  scheduledDeparture: null, actualDeparture: null, scheduledArrival: null, actualArrival: null,
+  status: null, tailNumber: null, aircraftType: null,
+});
+const legA: LegSnapshot = {
+  ...emptyLeg('EY101'), origin: 'TLV', destination: 'AUH', tailNumber: 'A6-XAA',
+  scheduledDeparture: '2026-10-10T12:05:00.000Z', scheduledArrival: '2026-10-10T15:20:00.000Z', status: 'Scheduled',
+};
+const legB: LegSnapshot = {
+  ...emptyLeg('EY102'), origin: 'AUH', destination: 'HKG',
+  scheduledDeparture: '2026-10-10T17:10:00.000Z', scheduledArrival: '2026-10-11T01:00:00.000Z', status: 'Scheduled',
+};
+const view = (a: LegSnapshot = legA, b: LegSnapshot = legB) => deriveTripView([a, b]);
+const BASE = view();
+
+// One event of each kind the brief names, plus the moved departure the urgent rule names.
+const KINDS: Record<string, { after: TripView; pressing: boolean }> = {
+  'aircraft swap': { after: view({ ...legA, tailNumber: 'A6-XCC' }), pressing: false },
+  'ETA moved': { after: view(legA, { ...legB, estimatedArrival: '2026-10-11T01:40:00.000Z' }), pressing: false },
+  'departure moved': { after: view(legA, { ...legB, estimatedDeparture: '2026-10-10T17:40:00.000Z' }), pressing: true },
+  cancelled: { after: view(legA, { ...legB, status: 'Cancelled' }), pressing: true },
+  diverted: { after: view({ ...legA, status: 'Diverted' }), pressing: true },
+  'tight connection': { after: view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z' }), pressing: true },
+};
+const eventOf = (kind: string): AlertEvent => {
+  const events = diffTripViews(1, BASE, KINDS[kind].after).filter((e) => !e.at); // milestones are not the kind under test
+  expect(events, kind).toHaveLength(1);
+  return events[0];
+};
+
+const TRAVEL_DAY = new Date('2026-10-10T08:00:00.000Z');
+const WEEK_BEFORE = new Date('2026-10-03T08:00:00.000Z');
+
+/** An inbox held to PROTOCOL.md's rules for put and withdraw, reached through the real client. */
+function stubInbox() {
+  const items = new Map<string, { content: string; state: State }>();
+  const calls: { method: string; id: string }[] = [];
+  let lose = false;
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    const id = decodeURIComponent(url.split('/v1/items/')[1]);
+    calls.push({ method: init.method!, id });
+    const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status });
+    const have = items.get(id);
+    let answer: Response;
+    if (init.method === 'PUT') {
+      const content = init.body as string;
+      if (!have) items.set(id, { content, state: 'open' });
+      answer = have && have.content !== content ? reply(409, { error: 'other content', state: have.state }) : reply(200, { state: items.get(id)!.state });
+    } else if (!have) {
+      answer = reply(404, { error: 'no such item' });
+    } else {
+      if (have.state === 'open' || have.state === 'answered') have.state = 'withdrawn';
+      answer = reply(200, { state: have.state });
+    }
+    if (lose) throw new TypeError('fetch failed'); // the inbox acted, but its answer was lost
+    return answer;
+  }) as unknown as typeof fetch;
+  return {
+    inbox: createInbox('https://inbox.example:6170', 'tok', fetchImpl),
+    items, calls,
+    loseAnswers: (on: boolean) => { lose = on; },
+    sent: (id: string) => JSON.parse(items.get(id)!.content),
+  };
+}
+
+let store: Store;
+afterEach(() => {
+  try { store?.close(); } catch { /* closed already */ }
+  vi.unstubAllGlobals();
+});
+
+function setup(now: Date, baseUrl: string | null = null) {
+  store = openStore(':memory:');
+  const trip = store.addTrip('Hong Kong', [{ flightNumber: 'EY101', date: '2026-10-10' }, { flightNumber: 'EY102', date: '2026-10-10' }]);
+  const stub = stubInbox();
+  return { trip, stub, notify: inboxNotify(stub.inbox, store, () => now, baseUrl) };
+}
+
+describe('a flight change as a tell', () => {
+  for (const kind of Object.keys(KINDS)) {
+    it(`${kind}: a tell with the trip and what changed as its title, urgent only if pressing on a travel day`, async () => {
+      for (const [now, travelling] of [[TRAVEL_DAY, true], [WEEK_BEFORE, false]] as const) {
+        const { trip, stub, notify } = setup(now);
+        const event = eventOf(kind);
+        expect(event.pressing, kind).toBe(KINDS[kind].pressing);
+        await notify(event, trip, KINDS[kind].after);
+        expect(stub.items.size).toBe(1);
+        const [id] = stub.items.keys();
+        expect(id).toMatch(/^change\.[0-9a-f]{16}$/);
+        const sent = stub.sent(id);
+        expect(sent.title).toBe(`Hong Kong: ${event.title}`);
+        expect(sent.body).toBe(event.message);
+        expect(sent.urgent ?? false, `${kind}, travel day ${travelling}`).toBe(KINDS[kind].pressing && travelling);
+      }
+    });
+  }
+
+  it('is never urgent on a day the trip does not travel, whatever the change', async () => {
+    const { trip, stub, notify } = setup(WEEK_BEFORE);
+    for (const kind of Object.keys(KINDS)) await notify(eventOf(kind), trip, KINDS[kind].after);
+    expect(stub.items.size).toBe(Object.keys(KINDS).length);
+    expect([...stub.items.keys()].map((id) => stub.sent(id).urgent ?? false)).toEqual(Object.keys(KINDS).map(() => false));
+  });
+
+  it('links to the trip page only when the page is served over https', () => {
+    const trip = { id: 4, label: 'x', legs: [] } as unknown as Trip;
+    const event = eventOf('cancelled');
+    expect(tellOf(event, { trip, view: BASE, now: WEEK_BEFORE, baseUrl: 'https://flights.example/' }).link).toBe('https://flights.example/trips.html?id=4');
+    expect(tellOf(event, { trip, view: BASE, now: WEEK_BEFORE, baseUrl: 'http://flights.example:3000' }).link).toBeUndefined();
+    expect(tellOf(event, { trip, view: BASE, now: WEEK_BEFORE, baseUrl: null }).link).toBeUndefined();
+  });
+
+  it('passes words from outside through plain(), with a fallback title', () => {
+    const trip = { id: 1, label: 'Trip‮ evil\x07', legs: [] } as unknown as Trip;
+    const event = { ...eventOf('cancelled'), title: '​', message: 'a\x00b\n\nc' };
+    expect(tellOf(event, { trip, view: BASE, now: WEEK_BEFORE, baseUrl: null })).toEqual({ title: 'Trip evil: Flight change', body: 'a b\n\nc' });
+  });
+});
+
+describe('the travel-day rule', () => {
+  const trip = { id: 1, label: 't', legs: [{ seq: 0, flightNumber: 'EY101', date: '2026-10-10' }, { seq: 1, flightNumber: 'EY102', date: '2026-10-10' }] } as unknown as Trip;
+
+  it('is the day a leg leaves, where it leaves from', () => {
+    expect(isTravelDay(trip, BASE, new Date('2026-10-09T21:30:00.000Z'))).toBe(true); // 00:30 on the 10th in TLV
+    expect(isTravelDay(trip, BASE, new Date('2026-10-09T20:30:00.000Z'))).toBe(true); // 23:30 on the 9th in TLV, but 00:30 on the 10th in AUH
+    expect(isTravelDay(trip, BASE, new Date('2026-10-09T19:30:00.000Z'))).toBe(false); // the 9th in TLV and in AUH
+  });
+
+  it('is also the day an overnight leg lands, where it lands', () => {
+    expect(isTravelDay(trip, BASE, new Date('2026-10-11T10:00:00.000Z'))).toBe(true); // 18:00 on the 11th in HKG
+    expect(isTravelDay(trip, BASE, new Date('2026-10-11T16:30:00.000Z'))).toBe(false); // 00:30 on the 12th in HKG
+  });
+
+  it('falls back to the leg dates in UTC before any source has the flights', () => {
+    expect(isTravelDay(trip, null, new Date('2026-10-10T23:00:00.000Z'))).toBe(true);
+    expect(isTravelDay(trip, null, new Date('2026-10-11T00:30:00.000Z'))).toBe(false);
+  });
+});
+
+describe('a later change of the same kind', () => {
+  const eta = (at: string) => view(legA, { ...legB, estimatedArrival: at });
+
+  it('withdraws the earlier tell for the same flight', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    const first = diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0];
+    const second = diffTripViews(1, eta('2026-10-11T01:40:00.000Z'), eta('2026-10-11T02:10:00.000Z'))[0];
+    expect(second.slot).toBe(first.slot);
+    await notify(first, trip, eta('2026-10-11T01:40:00.000Z'));
+    await notify(second, trip, eta('2026-10-11T02:10:00.000Z'));
+    const [a, b] = stub.items.keys();
+    expect([stub.items.get(a)!.state, stub.items.get(b)!.state]).toEqual(['withdrawn', 'open']);
+    expect(stub.calls.map((c) => c.method)).toEqual(['PUT', 'PUT', 'DELETE']);
+  });
+
+  it('withdraws the tight-connection tell once the connection looks OK again', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    const tight = KINDS['tight connection'].after;
+    const ok = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z' });
+    await notify(diffTripViews(1, ok, tight).find((e) => e.slot === 't1:conn0')!, trip, tight);
+    await notify(diffTripViews(1, tight, ok).find((e) => e.slot === 't1:conn0')!, trip, ok);
+    expect([...stub.items.values()].map((i) => [JSON.parse(i.content).urgent ?? false, i.state])).toEqual([[true, 'withdrawn'], [false, 'open']]);
+  });
+
+  it('leaves tells of other kinds, and of other flights, standing', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    for (const kind of Object.keys(KINDS)) await notify(eventOf(kind), trip, KINDS[kind].after);
+    expect([...stub.items.values()].map((i) => i.state)).toEqual(Object.keys(KINDS).map(() => 'open'));
+    expect(stub.calls.every((c) => c.method === 'PUT')).toBe(true);
+  });
+
+  it('withdraws an earlier tell whose put reached the inbox though its answer was lost', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    stub.loseAnswers(true);
+    await expect(notify(diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0], trip, BASE)).rejects.toThrow();
+    stub.loseAnswers(false);
+    await notify(diffTripViews(1, eta('2026-10-11T01:40:00.000Z'), eta('2026-10-11T02:10:00.000Z'))[0], trip, BASE);
+    expect([...stub.items.values()].map((i) => i.state)).toEqual(['withdrawn', 'open']);
+  });
+
+  it('lets a tell the owner has already seen stay seen', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    await notify(diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0], trip, BASE);
+    stub.items.values().next().value!.state = 'seen';
+    await notify(diffTripViews(1, eta('2026-10-11T01:40:00.000Z'), eta('2026-10-11T02:10:00.000Z'))[0], trip, BASE);
+    expect([...stub.items.values()].map((i) => i.state)).toEqual(['seen', 'open']);
+    expect(store.liveTells(diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0].slot)).toHaveLength(1);
+  });
+});
+
+describe('the poller with the inbox', () => {
+  const lookupOf = (snapshot: Record<string, LegSnapshot>): PollerDeps['lookup'] => async (q) => ({
+    query: q, fetchedAt: '', codeshareFlightNumbers: [],
+    distributions: Object.entries(snapshot[q.query]).filter(([k, v]) => v !== null && !['flightNumber', 'date'].includes(k)).map(([field, value]) => ({
+      field: field as never, values: [{ value: String(value), weight: 1, sources: ['flightstats'] }], unconfirmed: true, paywalledAt: [],
+    })),
+    sourceResults: [{ source: 'flightstats', fetchedAt: '', fields: {} }],
+  });
+
+  it('leaves an event unsent while the inbox is down, and tells it once the inbox is back', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    const deps: PollerDeps = {
+      store, notify, now: () => TRAVEL_DAY, log: () => {},
+      lookup: lookupOf({ EY101: legA, EY102: { ...legB, status: 'Cancelled' } }),
+    };
+    stub.loseAnswers(true);
+    await pollTrip(trip, deps);
+    expect(store.hasAlert('t1:EY102:status:cancelled')).toBe(false);
+    stub.loseAnswers(false);
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(store.hasAlert('t1:EY102:status:cancelled')).toBe(true);
+    const cancelled = [...stub.items.values()].map((i) => JSON.parse(i.content)).filter((t) => t.title.endsWith('EY102 cancelled'));
+    expect(cancelled).toEqual([{ title: 'Hong Kong: EY102 cancelled', body: 'EY102 AUH → HKG is reported Cancelled', urgent: true }]);
+  });
+});
+
+describe('where changes go', () => {
+  const quiet = () => {};
+
+  it('nowhere but the log when INBOX_URL is unset, even with an old NTFY_TOPIC', async () => {
+    store = openStore(':memory:');
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const logged: string[] = [];
+    const notify = ownerNotify({ NTFY_TOPIC: 'left-over-topic' }, store, () => TRAVEL_DAY, null, (m) => logged.push(m));
+    const trip = store.addTrip('t', [{ flightNumber: 'EY102', date: '2026-10-10' }]);
+    await notify(eventOf('cancelled'), trip, BASE);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(logged).toEqual(['[no INBOX_URL] EY102 cancelled: EY102 AUH → HKG is reported Cancelled']);
+  });
+
+  it('to the inbox, with the token from the systemd credential, when INBOX_URL is set', async () => {
+    store = openStore(':memory:');
+    const asked: { url: string; auth: string }[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      asked.push({ url, auth: (init.headers as Record<string, string>).Authorization });
+      return new Response('{"state":"open"}', { status: 200 });
+    });
+    const read = (path: string) => { expect(path).toBe(join('/run/credentials/flighttruth.service', 'inbox_token')); return 'tok-from-file\n'; };
+    const notify = ownerNotify({ INBOX_URL: 'https://inbox.example:6170', CREDENTIALS_DIRECTORY: '/run/credentials/flighttruth.service' }, store, () => TRAVEL_DAY, null, quiet, read);
+    const trip = store.addTrip('t', [{ flightNumber: 'EY102', date: '2026-10-10' }]);
+    await notify(eventOf('cancelled'), trip, BASE);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].url).toMatch(/^https:\/\/inbox\.example:6170\/v1\/items\/change\.[0-9a-f]{16}$/);
+    expect(asked[0].auth).toBe('Bearer tok-from-file');
+  });
+
+  it('refuses to start with INBOX_URL set but no credential', () => {
+    store = openStore(':memory:');
+    expect(() => ownerNotify({ INBOX_URL: 'https://inbox.example' }, store, () => TRAVEL_DAY, null, quiet)).toThrow(/inbox_token/);
+  });
+
+  it('never to ntfy: no code, page, unit or setting names it', () => {
+    const root = join(import.meta.dirname, '..');
+    const files = (dir: string): string[] => readdirSync(join(root, dir)).flatMap((name) => {
+      const path = join(dir, name);
+      return statSync(join(root, path)).isDirectory() ? files(path) : [path];
+    });
+    const shipped = [...files('src'), ...files('public'), ...files('packaging'), '.env.example', 'package.json', 'README.md'];
+    const namesNtfy = (file: string) => new RegExp('ntfy', 'i').test(readFileSync(join(root, file), 'utf8'));
+    expect(shipped.filter(namesNtfy)).toEqual([]);
+  });
+});

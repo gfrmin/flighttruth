@@ -163,7 +163,7 @@ export function flightTime(leg) {
 
 const EVENT_GAP_MS = 5 * 60_000;
 
-/** When an alert's event happened and, if it was pushed noticeably later, when it was sent. */
+/** When an alert's event happened and, if it was sent noticeably later, when it was sent. */
 export function alertTime(alert, now, timeZone = undefined) {
   const sent = sentLabel(alert.sentAt, now, timeZone);
   if (!alert.at || Math.abs(Date.parse(alert.sentAt) - Date.parse(alert.at)) <= EVENT_GAP_MS) return sent;

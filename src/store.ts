@@ -43,10 +43,15 @@ export interface Store {
   recordObservations(kind: 'flight' | 'aircraft', subjectKey: string, source: string, observedAt: string, fields: Record<string, string | null>): void;
   countObservations(): number;
   hasAlert(dedupeKey: string): boolean;
-  /** First record per dedupe key wins; `pushed` is false for events marked sent without a push. */
+  /** First record per dedupe key wins; `pushed` is false for events marked sent without telling the owner. */
   recordAlert(event: Pick<AlertEvent, 'dedupeKey' | 'title' | 'message' | 'at'>, pushed: boolean): void;
   /** Newest first. */
   listAlerts(tripId: number): TripAlert[];
+  /** Writes down a tell put (or about to be put) in the inbox under `slot`; again is a no-op. */
+  recordTell(slot: string, id: string): void;
+  /** The tells in `slot` not yet withdrawn, oldest first. */
+  liveTells(slot: string): string[];
+  markTellWithdrawn(id: string): void;
   close(): void;
 }
 
@@ -85,6 +90,13 @@ CREATE TABLE IF NOT EXISTS alert (
   sent_at TEXT NOT NULL,
   body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tell (
+  id TEXT PRIMARY KEY,
+  slot TEXT NOT NULL,
+  put_at TEXT NOT NULL,
+  withdrawn_at TEXT
+);
+CREATE INDEX IF NOT EXISTS tell_slot ON tell (slot, withdrawn_at);
 `;
 
 interface AlertRow {
@@ -207,6 +219,14 @@ export function openStore(path: string): Store {
     recordAlert(event, pushed) {
       db.prepare('INSERT OR IGNORE INTO alert (dedupe_key, sent_at, body, trip_id, title, event_at, pushed) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(event.dedupeKey, new Date().toISOString(), event.message, tripIdOf(event.dedupeKey), event.title, event.at ?? null, pushed ? 1 : 0);
+    },
+    recordTell(slot, id) {
+      db.prepare('INSERT OR IGNORE INTO tell (id, slot, put_at) VALUES (?, ?, ?)').run(id, slot, new Date().toISOString());
+    },
+    liveTells: (slot) =>
+      (db.prepare('SELECT id FROM tell WHERE slot = ? AND withdrawn_at IS NULL ORDER BY put_at, rowid').all(slot) as { id: string }[]).map((r) => r.id),
+    markTellWithdrawn(id) {
+      db.prepare('UPDATE tell SET withdrawn_at = ? WHERE id = ? AND withdrawn_at IS NULL').run(new Date().toISOString(), id);
     },
     listAlerts: (tripId) =>
       (db.prepare(

@@ -1,5 +1,5 @@
 import express from 'express';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { lookupFlight } from './lookupFlight.js';
@@ -11,7 +11,8 @@ import { createCallsignLookup, createPositionLookup } from './livePosition.js';
 import { createEnricher } from './enrich.js';
 import { scrapeHtml } from './scrape.js';
 import { createTripPoller, type PollerDeps } from './poller.js';
-import { sendNtfy } from './alerts.js';
+import { createInbox } from './inbox.js';
+import { inboxNotify, type Notify } from './tells.js';
 import type { LookupType, SourceFetcher } from './types.js';
 import { placeNames } from './airports.js';
 import { createTripUpdates, type TripUpdates } from './tripUpdates.js';
@@ -183,24 +184,43 @@ export function createApp(deps: AppDeps) {
   return app;
 }
 
+/** The systemd credential holding the inbox token: one line, read from $CREDENTIALS_DIRECTORY. */
+export const INBOX_CREDENTIAL = 'inbox_token';
+
+/**
+ * How the owner hears of a change: a tell in their inbox when INBOX_URL is set, with the token
+ * from the systemd credential; otherwise only a log line, and nothing is sent anywhere.
+ */
+export function ownerNotify(
+  env: NodeJS.ProcessEnv,
+  store: Store,
+  now: () => Date,
+  baseUrl: string | null,
+  log: (msg: string) => void,
+  readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+): Notify {
+  const url = env.INBOX_URL;
+  if (!url) return async (e) => log(`[no INBOX_URL] ${e.title}: ${e.message}`);
+  const dir = env.CREDENTIALS_DIRECTORY;
+  if (!dir) throw new Error(`INBOX_URL is set but there is no ${INBOX_CREDENTIAL} credential (CREDENTIALS_DIRECTORY is unset)`);
+  return inboxNotify(createInbox(url, readFile(join(dir, INBOX_CREDENTIAL))), store, now, baseUrl);
+}
 
 function main() {
   if (existsSync('.env')) process.loadEnvFile('.env');
   missingSourceWarnings(process.env).forEach((w) => console.warn(`warning: ${w}`));
   const sources = buildSources(process.env);
   const store = openStore(process.env.FLIGHTTRUTH_DB ?? join(homedir(), '.local/share/flighttruth/flighttruth.db'));
-  const topic = process.env.NTFY_TOPIC;
   const baseUrl = process.env.FLIGHTTRUTH_URL ?? null;
   const log = (msg: string) => console.log(msg);
+  const now = () => new Date();
   const updates = createTripUpdates();
 
   const deps: PollerDeps = {
     store,
     lookup: (q) => lookupFlight(q, sources, { forceRefresh: true }),
-    notify: topic
-      ? (e, tripId) => sendNtfy(topic, e, baseUrl ? `${baseUrl}/trips.html?id=${tripId}` : null)
-      : async (e) => log(`[no NTFY_TOPIC] ${e.title}: ${e.message}`),
-    now: () => new Date(),
+    notify: ownerNotify(process.env, store, now, baseUrl, log),
+    now,
     log,
     position: createPositionLookup(),
     positionByCallsign: createCallsignLookup(),

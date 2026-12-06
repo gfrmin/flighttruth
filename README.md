@@ -7,7 +7,9 @@ flighttruth is a small self-hosted server that watches your trips:
 - It asks a dozen sources about every leg and reconciles what they say.
 - It follows the plane that will fly you, so a late inbound plane warns you before the departure
   board does.
-- It pushes changes to your phone through [ntfy](https://ntfy.sh).
+- It tells you of changes through your own
+  [inbox](https://github.com/gfrmin/inbox-protocol): a cancellation, a diversion, a tight
+  connection or a moved departure rings your phone on a travel day; the rest waits on its page.
 
 One person runs it for themselves and the people they travel with. It is not a multi-user service.
 
@@ -60,12 +62,14 @@ in `src/sources/index.ts`. Source plugins are on the [roadmap](#roadmap).
 
 ```
 src/server.ts          express: the API and the static pages in public/
-src/poller.ts          polls each active trip, faster near departure, and decides what to push
+src/poller.ts          polls each active trip, faster near departure, and decides what to tell
 src/lookupFlight.ts    asks every source about one flight, then the route-aware second pass
 src/aggregate.ts       reconciles values across sources, using the weights in src/types.ts
 src/trip.ts            the trip view: phases, milestones, connections and their risk
 src/enrich.ts          the plane's earlier flights that day, and the route's track record
-src/alerts.ts          turns view changes into pushes, sent through ntfy
+src/alerts.ts          turns view changes into alert events
+src/tells.ts           makes each event a tell in your inbox, and withdraws the one it replaces
+src/inbox.ts           the client for the inbox protocol (gfrmin/inbox-protocol, pinned tag)
 src/store.ts           SQLite (node:sqlite): trips, observations, sent alerts
 public/                the trip pages, plain ES modules with no build step
 ```
@@ -87,7 +91,10 @@ your browser can't make them for you:
 - Every request, reads too, must carry that origin's host in `Host`, else 421. So open the page
   at exactly that address: with the defaults, `http://127.0.0.1:3000`, not `localhost`.
 
-Your ntfy topic works like a password: anyone who knows it can read your pushes.
+Changes go only to the inbox at `INBOX_URL`, over HTTPS, with a token of this server's own. The
+token is never in `.env` or the repo: it is the systemd credential `inbox_token`, read from
+`$CREDENTIALS_DIRECTORY` (see `packaging/flighttruth.service`). With `INBOX_URL` unset, nothing
+is sent anywhere: changes are only logged.
 
 ## Setup
 
@@ -100,9 +107,8 @@ cp .env.example .env      # then fill in what you use; everything is optional
 npm start                 # open http://127.0.0.1:3000 (not localhost: see Security model)
 ```
 
-Open the page, enter flight numbers and a date, and subscribe to your `NTFY_TOPIC` in the ntfy
-app. To run it as a service, `packaging/flighttruth.service` is a systemd user unit; install
-steps are in its header.
+Open the page and enter flight numbers and a date. To run it as a service,
+`packaging/flighttruth.service` is a systemd user unit; install steps are in its header.
 
 ## Configuration
 
