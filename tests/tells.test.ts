@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { diffTripViews, type AlertEvent } from '../src/alerts.js';
 import { createInbox, type State } from '../src/inbox.js';
 import { openStore, type Store, type Trip } from '../src/store.js';
-import { inboxTeller, isTravelDay, tellOf } from '../src/tells.js';
+import { inboxTeller, isTravelDay, tellOf, travelDayEnds } from '../src/tells.js';
 import { ownerNotify } from '../src/server.js';
 import { pollTrip, type PollerDeps } from '../src/poller.js';
 import { deriveTripView, type LegSnapshot, type TripView } from '../src/trip.js';
@@ -50,10 +50,16 @@ function stubInbox() {
   const calls: { method: string; id: string }[] = [];
   let lose = false;
   let refuse = new Set<string>();
+  const answers: { method: string; status: number }[] = [];
   const fetchImpl = (async (url: string, init: RequestInit) => {
     const id = decodeURIComponent(url.split('/v1/items/')[1]);
     calls.push({ method: init.method!, id });
     if (refuse.has(init.method!)) throw new TypeError('fetch failed'); // the inbox never saw it
+    const given = answers.findIndex((a) => a.method === init.method);
+    if (given >= 0) {
+      const [{ status }] = answers.splice(given, 1); // answered without acting
+      return new Response(JSON.stringify({ error: `status ${status}` }), { status });
+    }
     const reply = (status: number, body: object) => new Response(JSON.stringify(body), { status });
     const have = items.get(id);
     let answer: Response;
@@ -76,6 +82,8 @@ function stubInbox() {
     loseAnswers: (on: boolean) => { lose = on; },
     /** The inbox cannot be reached for these methods, and acts on none of them. */
     down: (...methods: string[]) => { refuse = new Set(methods); },
+    /** The next call by `method` is answered `status`, and the inbox does nothing. */
+    answer: (method: string, status: number) => { answers.push({ method, status }); },
     sent: (id: string) => JSON.parse(items.get(id)!.content),
   };
 }
@@ -90,7 +98,10 @@ function setup(now: Date, baseUrl: string | null = null) {
   store = openStore(':memory:');
   const trip = store.addTrip('Hong Kong', [{ flightNumber: 'EY101', date: '2026-10-10' }, { flightNumber: 'EY102', date: '2026-10-10' }]);
   const stub = stubInbox();
-  return { trip, stub, ...inboxTeller(stub.inbox, store, () => now, baseUrl) };
+  const logged: string[] = [];
+  let clock = now;
+  const teller = inboxTeller(stub.inbox, store, () => clock, baseUrl, (m) => logged.push(m));
+  return { trip, stub, logged, setNow: (d: Date) => { clock = d; }, ...teller };
 }
 
 describe('a flight change as a tell', () => {
@@ -282,6 +293,103 @@ describe('the poller with the inbox', () => {
     await pollTrip(store.getTrip(trip.id)!, deps);
     await pollTrip(store.getTrip(trip.id)!, deps);
     expect(connTells(stub)).toEqual([['Connection at AUH looks OK again', false, 'open']]);
+  });
+});
+
+describe('what the inbox answers', () => {
+  const cancelled = () => eventOf('cancelled');
+  const open = (stub: ReturnType<typeof stubInbox>) => [...stub.items.values()].filter((i) => i.state === 'open').map((i) => JSON.parse(i.content).title);
+
+  for (const status of [401, 403, 301, 404, 409]) {
+    it(`keeps a tell the inbox answered ${status}, and puts it on the next settle`, async () => {
+      const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+      stub.answer('PUT', status);
+      await expect(notify(cancelled(), trip, KINDS.cancelled.after)).rejects.toMatchObject({ status });
+      expect(open(stub)).toEqual([]);
+      await settle();
+      expect(open(stub)).toEqual(['Hong Kong: EY102 cancelled']);
+    });
+  }
+
+  it('says a 401 on every poll until the token is known, then tells (the probe)', async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    const logs: string[] = [];
+    const deps: PollerDeps = {
+      store, notify, settle, now: () => TRAVEL_DAY, log: (m) => logs.push(m),
+      lookup: async (q) => ({ query: q, fetchedAt: '', codeshareFlightNumbers: [], distributions: [], sourceResults: [] }),
+    };
+    stub.answer('PUT', 401);
+    await expect(notify(cancelled(), trip, KINDS.cancelled.after)).rejects.toMatchObject({ status: 401 });
+    stub.answer('PUT', 401);
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(logs.filter((m) => m.includes('status 401'))).toHaveLength(1);
+    await pollTrip(store.getTrip(trip.id)!, deps);
+    expect(open(stub).filter((t) => t.endsWith('cancelled'))).toEqual(['Hong Kong: EY102 cancelled']);
+  });
+
+  for (const status of [400, 413]) {
+    it(`sets aside a tell the inbox answered ${status}, says so once, and does not try it again`, async () => {
+      const { trip, stub, notify, settle, logged } = setup(TRAVEL_DAY);
+      stub.answer('PUT', status);
+      await notify(cancelled(), trip, KINDS.cancelled.after);
+      await settle();
+      expect(stub.calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+      expect(logged.filter((m) => m.includes('setting it aside'))).toHaveLength(1);
+    });
+  }
+});
+
+describe('an urgent tell held back past its travel day', () => {
+  it('goes out not urgent, and the urgent one never does', async () => {
+    const { trip, stub, notify, settle, setNow } = setup(TRAVEL_DAY);
+    stub.down('PUT');
+    await expect(notify(eventOf('cancelled'), trip, KINDS.cancelled.after)).rejects.toThrow();
+    stub.down();
+    setNow(new Date('2026-10-12T09:00:00.000Z')); // the trip's last travel day, the 11th in HKG, is over
+    await settle();
+    expect([...stub.items.values()].map((i) => [JSON.parse(i.content), i.state])).toEqual([
+      [{ title: 'Hong Kong: EY102 cancelled', body: 'EY102 AUH → HKG is reported Cancelled' }, 'open'],
+    ]);
+    const slot = eventOf('cancelled').slot;
+    expect(store.unsettledTells(slot).map((t) => [t.put, t.newest])).toEqual([[true, true]]);
+  });
+
+  it('still rings when it goes out before its travel day ends', async () => {
+    const { trip, stub, notify, settle, setNow } = setup(TRAVEL_DAY);
+    stub.down('PUT');
+    await expect(notify(eventOf('cancelled'), trip, KINDS.cancelled.after)).rejects.toThrow();
+    stub.down();
+    setNow(new Date('2026-10-10T19:00:00.000Z'));
+    await settle();
+    expect([...stub.items.values()].map((i) => JSON.parse(i.content).urgent)).toEqual([true]);
+  });
+
+  it('knows when the travel day ends, by the latest clock it is a travel day on', () => {
+    const trip = () => ({ id: 1, label: 't', legs: [{ seq: 0, flightNumber: 'EY101', date: '2026-10-10' }, { seq: 1, flightNumber: 'EY102', date: '2026-10-10' }] }) as unknown as Trip;
+    expect(travelDayEnds(trip(), BASE, TRAVEL_DAY)?.toISOString()).toBe('2026-10-10T21:00:00.000Z'); // midnight in TLV, the later of TLV's and AUH's
+    expect(travelDayEnds(trip(), BASE, new Date('2026-10-11T10:00:00.000Z'))?.toISOString()).toBe('2026-10-11T16:00:00.000Z'); // midnight in HKG
+    expect(travelDayEnds(trip(), BASE, WEEK_BEFORE)).toBeNull();
+  });
+});
+
+describe('settling', () => {
+  it('runs one at a time, so two polls at once put a tell once', async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    stub.down('PUT');
+    await expect(notify(eventOf('cancelled'), trip, KINDS.cancelled.after)).rejects.toThrow();
+    stub.down();
+    await Promise.all([settle(), settle(), settle()]);
+    expect(stub.calls.filter((c) => c.method === 'PUT')).toHaveLength(2); // the failed one, then one
+  });
+
+  it('keeps going after a settle that failed', async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    stub.down('PUT');
+    await expect(notify(eventOf('cancelled'), trip, KINDS.cancelled.after)).rejects.toThrow();
+    await expect(settle()).rejects.toThrow();
+    stub.down();
+    await settle();
+    expect([...stub.items.values()].map((i) => i.state)).toEqual(['open']);
   });
 });
 
