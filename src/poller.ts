@@ -3,7 +3,7 @@ import type { FlightLookupResult } from './lookupFlight.js';
 import type { FlightQuery } from './types.js';
 import { airportTimezone } from './airports.js';
 import { deriveTripView, snapshotFromLookup, type LegSnapshot, type TripView } from './trip.js';
-import { blindSlot, diffTripViews, legSlot, type AlertEvent } from './alerts.js';
+import { blindSlot, diffTripViews, heldByDisruption, legSlot, onePut, type AlertEvent } from './alerts.js';
 import type { CallsignLookup, LivePosition, PositionLookup } from './livePosition.js';
 import type { EnrichInput, LegExtras } from './enrich.js';
 
@@ -175,14 +175,15 @@ function inboundEvents(trip: Trip, view: TripView): AlertEvent[] {
     if (!rot?.tight || !inbound?.arrival || leg.phase !== 'scheduled') return [];
     const lands = `${inbound.status === 'Landed' ? 'landed' : 'lands'} ${inbound.destination ?? ''} ${hhmm(inbound.arrival, inbound.destination)}`;
     const late = inbound.arrivalDelay != null && inbound.arrivalDelay > 5 ? ` (${inbound.arrivalDelay} min late)` : '';
-    return [{
+    return heldByDisruption(leg, [{
       dedupeKey: `t${trip.id}:${leg.flightNumber}:${leg.date}:inbound-tight:${inbound.flight}`,
       slot: legSlot(trip.id, leg),
       inbox: 'put',
+      topic: 'departure',
       title: `${leg.flightNumber}'s plane is running tight`,
       message: `${leg.tailNumber ?? 'The plane'} ${lands}${late} on ${inbound.flight ?? 'its previous flight'} from ${inbound.origin ?? '?'}: ${rot.turnMinutes} min to turn around before ${leg.flightNumber}, needs about ${rot.minTurnMinutes}. Expect a late departure.`,
       pressing: false,
-    }];
+    }]);
   });
 }
 
@@ -227,10 +228,10 @@ export async function pollTrip(trip: Trip, deps: PollerDeps): Promise<TripView> 
   const view = deriveTripView(polls.map((p) => p.snapshot));
   const blind = trip.legs.flatMap((leg, i) => blindEvent(trip, leg, polls[i], deps.now()));
 
-  // A leg's later put replaces its earlier one, so the airline's own news comes after the guess
-  // from the inbound plane.
-  for (const event of [...inboundEvents(trip, view), ...blind, ...pendingEvents(trip, view)]) {
-    if (deps.store.hasAlert(event.dedupeKey)) continue;
+  // One new put per slot from a poll, the airline's own news ranked over the guess from the
+  // inbound plane: what is not put is still on the trip page.
+  const fresh = [...pendingEvents(trip, view), ...blind, ...inboundEvents(trip, view)].filter((e) => !deps.store.hasAlert(e.dedupeKey));
+  for (const event of onePut(fresh)) {
     // Old news puts nothing, but what it ends is still withdrawn.
     const stale = !!event.at && deps.now().getTime() - Date.parse(event.at) > STALE_EVENT_MS;
     const told: AlertEvent = stale && event.inbox === 'put' ? { ...event, inbox: 'none' } : event;

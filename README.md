@@ -10,7 +10,7 @@ flighttruth is a small self-hosted server that watches your trips:
 - It tells you of changes through your own
   [inbox](https://github.com/gfrmin/inbox-protocol): a cancellation, a diversion, a tight
   connection or a moved departure rings your phone on a travel day. Each flight shows as one
-  item there, replaced as its news changes and withdrawn once it has left or landed; what needs
+  item there, replaced as its news changes and withdrawn once it is over; what needs
   nothing from you (a plane assigned, a step that went as planned) is only on the trip page.
 
 One person runs it for themselves and the people they travel with. It is not a multi-user service.
@@ -31,8 +31,9 @@ One person runs it for themselves and the people they travel with. It is not a m
   under callsigns unrelated to the flight number.
 - **Pushes that mean something.** A cancellation, a diversion, a departure or arrival estimate
   that moved by 15 minutes or more, a late inbound plane, and a connection that has become at
-  risk. One item per flight and per connection: the next change replaces it, and it is withdrawn
-  once the flight has left or landed, or the connection looks fine again. Old news is never
+  risk. One item per flight and per connection: the next change replaces it. News of the departure
+  is withdrawn once the flight leaves, any other once it lands or the connection looks fine
+  again; a cancellation or diversion stays until you dismiss it. Old news is never
   pushed. Aircraft assigned or swapped, left the gate, took off, landed and at the gate (with
   the baggage belt) are on the trip page.
 - **A phone-first trip page.** One line on where things stand, a flight strip per leg, every

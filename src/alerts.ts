@@ -10,11 +10,21 @@ import type { LegView, LocalTime, TripView } from './trip.js';
  */
 export type InboxEffect = 'put' | 'clear' | 'none';
 
+/**
+ * What an item is about, and so what ends it: an item about the departure ends when the flight
+ * leaves; one about the arrival, or the whole flight, only when it lands. For a clear, what it
+ * ends: `departure` withdraws the slot's item only if that item is about the departure, `flight`
+ * withdraws whatever is there.
+ */
+export type Topic = 'departure' | 'arrival' | 'flight';
+
 export interface AlertEvent {
   dedupeKey: string;
   /** What this event is about: one flight leg, or one connection. A slot shows at most one item. */
   slot: string;
   inbox: InboxEffect;
+  /** For a put, what the item is about; for a clear, what it ends. Unset means the whole thing. */
+  topic?: Topic;
   title: string;
   message: string;
   /** Rings the owner when it happens on a travel day (cancelled, diverted, a tight connection, a moved departure). */
@@ -64,11 +74,14 @@ const atGate = (gate: string | null | undefined, terminal: string | null | undef
 // the (gate-time) schedule; takeoff and landing are runway times, so they get no delay phrase.
 // A milestone is a step going as planned, so it puts nothing; each one ends what an item about
 // the leg's departure or arrival said, so it withdraws that item.
+// Leaving the gate and taking off end news of the departure; landing and the gate end everything.
+const ENDS: Record<string, Topic> = { pushback: 'departure', takeoff: 'departure', landed: 'flight', 'at-gate': 'flight' };
+
 function milestoneEvents(tripId: number, prev: LegView | undefined, next: LegView): AlertEvent[] {
   const { flightNumber: f, milestones: m } = next;
   const was = prev?.milestones;
   const event = (kind: string, title: string, message: string, time: LocalTime): AlertEvent => ({
-    dedupeKey: `t${tripId}:${f}:${kind}`, slot: legSlot(tripId, next), inbox: 'clear', title: `${f} ${title}`, message, pressing: false, at: time.utc,
+    dedupeKey: `t${tripId}:${f}:${kind}`, slot: legSlot(tripId, next), inbox: 'clear', topic: ENDS[kind], title: `${f} ${title}`, message, pressing: false, at: time.utc,
   });
   const events: AlertEvent[] = [];
   if (m.pushback && !was?.pushback) {
@@ -114,6 +127,7 @@ function estimateEvents(tripId: number, prev: LegView | undefined, next: LegView
       dedupeKey: `t${tripId}:${next.flightNumber}:${kind}:${bucket}`,
       slot: legSlot(tripId, next),
       inbox: 'put' as const,
+      topic: end,
       title: `${next.flightNumber} ${title}`,
       message: `${next.flightNumber} ${verb} ${next[place] ?? ''} ${eta.local}${delayPhrase(scheduled, eta)}`,
       pressing,
@@ -126,12 +140,16 @@ const DISRUPTIONS = [
   { kind: 'diverted', pattern: /divert/i },
 ] as const;
 
+/** Whether the leg is reported cancelled or diverted now. */
+export const disrupted = (leg: Pick<LegView, 'status'>): boolean => DISRUPTIONS.some(({ pattern }) => pattern.test(leg.status ?? ''));
+
 function disruptionEvents(tripId: number, prev: LegView | undefined, next: LegView): AlertEvent[] {
   return DISRUPTIONS.filter(({ pattern }) => pattern.test(next.status ?? '') && !pattern.test(prev?.status ?? ''))
     .map(({ kind }) => ({
       dedupeKey: `t${tripId}:${next.flightNumber}:status:${kind}`,
       slot: legSlot(tripId, next),
       inbox: 'put' as const,
+      topic: 'flight' as const,
       title: `${next.flightNumber} ${kind}`,
       message: `${next.flightNumber} ${next.origin ?? '?'} → ${next.destination ?? '?'} is reported ${next.status}`,
       pressing: true,
@@ -164,20 +182,26 @@ function connectionEvents(tripId: number, prev: TripView | null, next: TripView)
 }
 
 /**
- * One leg's events, of which at most one puts: the first that does, so a cancellation outranks a
- * moved departure, which outranks a moved arrival. The others still reach the trip page.
+ * At most one put per slot: the first in the list, so the list is ranked -- a cancellation
+ * outranks a moved departure, which outranks a moved arrival. The others still reach the trip page.
  */
-export const onePut = (events: AlertEvent[]): AlertEvent[] => {
-  const first = events.findIndex((e) => e.inbox === 'put');
-  return events.map((e, i) => (e.inbox === 'put' && i !== first ? { ...e, inbox: 'none' } : e));
-};
+export const onePut = (events: AlertEvent[]): AlertEvent[] =>
+  events.map((e, i) => (e.inbox === 'put' && events.findIndex((o) => o.inbox === 'put' && o.slot === e.slot) !== i ? { ...e, inbox: 'none' } : e));
+
+/**
+ * While a leg is cancelled or diverted, that is what its item says, across polls: no estimate,
+ * milestone or guess puts into its slot or clears it. Only news of the disruption itself (the one
+ * put about the whole flight) does.
+ */
+export const heldByDisruption = (leg: Pick<LegView, 'status'>, events: AlertEvent[]): AlertEvent[] =>
+  disrupted(leg) ? events.map((e) => (e.inbox === 'put' && e.topic === 'flight' ? e : { ...e, inbox: 'none' })) : events;
 
 /** Pure diff of two trip views into alert events. Deduping against already-sent alerts is the poller's job. */
 export function diffTripViews(tripId: number, prev: TripView | null, next: TripView): AlertEvent[] {
-  const legEvents = next.legs.flatMap((leg, i) => [
+  const legEvents = next.legs.flatMap((leg, i) => heldByDisruption(leg, [
     ...tailEvents(tripId, prev?.legs[i], leg),
     ...milestoneEvents(tripId, prev?.legs[i], leg),
     ...onePut([...disruptionEvents(tripId, prev?.legs[i], leg), ...estimateEvents(tripId, prev?.legs[i], leg)]),
-  ]);
+  ]));
   return [...legEvents, ...connectionEvents(tripId, prev, next)];
 }

@@ -3,9 +3,11 @@
 // One item per thing (inbox-protocol, "What an agent must do", 10 and 11): a flight leg, or a
 // connection, is a slot, and a slot shows at most one tell. An event that needs the owner becomes
 // the slot's tell -- the trip and what changed as its title, the detail as its body -- and the
-// tell before it is withdrawn in the same run. An event that ends what the tell said (the flight
-// left or landed, the connection is fine again) withdraws it and puts nothing. An event that needs
-// nothing from the owner (a plane assigned) leaves the inbox alone.
+// tell before it is withdrawn in the same run. An event that ends what the tell said withdraws it
+// and puts nothing: leaving the gate or taking off ends a tell about the departure, landing ends
+// any tell, a connection fine again ends its tell. An event that needs nothing from the owner (a
+// plane assigned) leaves the inbox alone. While a flight is cancelled or diverted, only news of
+// that touches its tell (src/alerts.ts, heldByDisruption).
 //
 // A tell is urgent -- it rings the owner's phone -- only when the event is pressing (cancelled,
 // diverted, a tight connection, a moved departure) and today is a travel day for its trip.
@@ -145,12 +147,15 @@ export function inboxTeller(
     async notify(event, trip, view) {
       if (event.inbox === 'none') return;
       if (event.inbox === 'clear') {
+        // A clear that ends only the departure leaves an item about anything else standing.
+        const shown = store.unsettledTells(event.slot).find((t) => t.newest);
+        if (event.topic === 'departure' && shown?.topic !== 'departure') return;
         store.recordClear(event.slot, event.dedupeKey);
       } else {
         const at = now();
         const tell = tellOf(event, { trip, view, now: at, baseUrl });
         const ringsUntil = tell.urgent ? travelDayEnds(trip, view, at)?.toISOString() ?? null : null;
-        store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey, ringsUntil);
+        store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey, ringsUntil, event.topic ?? 'flight');
       }
       await oneAtATime(event.slot);
     },

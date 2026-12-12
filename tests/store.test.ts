@@ -147,8 +147,8 @@ describe('the tell table', () => {
     store.recordTell('t1:conn0', 'change.0000000000000002', '{"title":"t"}', 't1:conn0:ok:60', null);
     store.recordTell('t1:conn0', 'change.0000000000000003', '{"title":"u"}', 't1:conn0:ok:60', null);
     expect(store.unsettledTells('t1:conn0')).toEqual([
-      { id: 'change.0000000000000001', slot: 't1:conn0', content: null, put: true, newest: false, dedupeKey: null, ringsUntil: null, clears: false },
-      { id: 'change.0000000000000002', slot: 't1:conn0', content: '{"title":"t"}', put: false, newest: true, dedupeKey: 't1:conn0:ok:60', ringsUntil: null, clears: false },
+      { id: 'change.0000000000000001', slot: 't1:conn0', content: null, put: true, newest: false, dedupeKey: null, ringsUntil: null, topic: null, clears: false },
+      { id: 'change.0000000000000002', slot: 't1:conn0', content: '{"title":"t"}', put: false, newest: true, dedupeKey: 't1:conn0:ok:60', ringsUntil: null, topic: null, clears: false },
     ]);
     store.close();
     rmSync(dir, { recursive: true });

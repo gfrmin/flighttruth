@@ -317,13 +317,15 @@ describe('the poller with the inbox', () => {
 
   // The flight from the issue, poll by poll: every change is recorded on the trip page, but the
   // inbox only ever shows one item for the flight, replaced in the run that saw the change.
-  it('leaves one item for one flight, from the first estimate to the gate', async () => {
+  /** EY101 polled through the real poller and store: each run changes the leg, polls, and says what the inbox was asked and shows. */
+  const flight = (extra: Partial<PollerDeps> = {}) => {
     const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
     let clock = TRAVEL_DAY;
     let legNow: LegSnapshot = legA;
     const deps: PollerDeps = {
       store, notify, settle, now: () => clock, log: () => {},
       lookup: async (q) => lookupOf({ EY101: legNow, EY102: legB })(q),
+      ...extra,
     };
     const open = () => [...stub.items.values()].filter((i) => i.state === 'open').map((i) => JSON.parse(i.content).title.replace('Hong Kong: ', ''));
     const run = async (at: string, change: Partial<LegSnapshot>) => {
@@ -333,6 +335,11 @@ describe('the poller with the inbox', () => {
       await pollTrip(store.getTrip(trip.id)!, deps);
       return { calls: stub.calls.slice(before).map((c) => c.method), open: open() };
     };
+    return { trip, run };
+  };
+
+  it('leaves one item for one flight, from the first estimate to the gate', async () => {
+    const { trip, run } = flight();
     const steps = [
       // the plane is assigned: the owner can do nothing about it
       [await run('2026-10-10T08:00:00.000Z', {}), [], []],
@@ -369,6 +376,60 @@ describe('the poller with the inbox', () => {
       ['EY101 at the gate', false],
     ]);
     expect(store.unsettledTells()).toEqual([]);
+  });
+
+  it('keeps a cancelled flight saying cancelled, whatever estimates come after', async () => {
+    const { run } = flight();
+    const steps = [
+      [await run('2026-10-10T08:00:00.000Z', { status: 'Cancelled' }), ['PUT'], ['EY101 cancelled']],
+      [await run('2026-10-10T09:00:00.000Z', { estimatedDeparture: '2026-10-10T12:45:00.000Z' }), [], ['EY101 cancelled']],
+      [await run('2026-10-10T10:00:00.000Z', { estimatedArrival: '2026-10-10T16:10:00.000Z' }), [], ['EY101 cancelled']],
+    ] as const;
+    expect(steps.map(([got]) => got)).toEqual(steps.map(([, calls, open]) => ({ calls, open })));
+  });
+
+  it('keeps a diverted flight saying diverted once it has landed', async () => {
+    const { run } = flight();
+    const steps = [
+      [await run('2026-10-10T12:20:00.000Z', { actualDeparture: '2026-10-10T12:15:00.000Z' }), [], []],
+      [await run('2026-10-10T14:00:00.000Z', { status: 'Diverted' }), ['PUT'], ['EY101 diverted']],
+      [await run('2026-10-10T14:40:00.000Z', { actualArrival: '2026-10-10T14:35:00.000Z' }), [], ['EY101 diverted']],
+      [await run('2026-10-10T14:50:00.000Z', { gateArrival: '2026-10-10T14:45:00.000Z' }), [], ['EY101 diverted']],
+    ] as const;
+    expect(steps.map(([got]) => got)).toEqual(steps.map(([, calls, open]) => ({ calls, open })));
+  });
+
+  it('lets a late-reported departure end news of the departure only, never of the arrival', async () => {
+    const { run } = flight();
+    const steps = [
+      [await run('2026-10-10T12:20:00.000Z', { actualDeparture: '2026-10-10T12:15:00.000Z' }), [], []],
+      [await run('2026-10-10T13:00:00.000Z', { estimatedArrival: '2026-10-10T16:00:00.000Z' }), ['PUT'], ['EY101 arrival estimate moved']],
+      [await run('2026-10-10T13:10:00.000Z', { gateDeparture: '2026-10-10T12:05:00.000Z' }), [], ['EY101 arrival estimate moved']],
+      [await run('2026-10-10T16:05:00.000Z', { actualArrival: '2026-10-10T15:58:00.000Z' }), ['DELETE'], []],
+    ] as const;
+    expect(steps.map(([got]) => got)).toEqual(steps.map(([, calls, open]) => ({ calls, open })));
+  });
+
+  it('keeps a late arrival standing when the flight leaves after it replaced the moved departure', async () => {
+    const { run } = flight();
+    const steps = [
+      [await run('2026-10-10T10:00:00.000Z', { estimatedDeparture: '2026-10-10T12:45:00.000Z', estimatedArrival: '2026-10-10T15:40:00.000Z' }), ['PUT'], ['EY101 departure moved']],
+      [await run('2026-10-10T11:00:00.000Z', { estimatedArrival: '2026-10-10T16:00:00.000Z' }), ['PUT', 'DELETE'], ['EY101 arrival estimate moved']],
+      [await run('2026-10-10T12:50:00.000Z', { gateDeparture: '2026-10-10T12:45:00.000Z' }), [], ['EY101 arrival estimate moved']],
+      [await run('2026-10-10T13:00:00.000Z', { actualDeparture: '2026-10-10T12:55:00.000Z' }), [], ['EY101 arrival estimate moved']],
+    ] as const;
+    expect(steps.map(([got]) => got)).toEqual(steps.map(([, calls, open]) => ({ calls, open })));
+  });
+
+  it("lets the airline's moved departure, not the inbound plane's guess, be the item when both come in one poll", async () => {
+    const tightInbound = {
+      previous: [{ flight: 'EY100', origin: 'AUH', destination: 'TLV', std: null, atd: null, sta: '2026-10-10T11:30:00.000Z', status: 'Estimated', arrival: '2026-10-10T11:50:00.000Z', arrivalDelay: 20, arrivalLocal: null }],
+      turnMinutes: 15, minTurnMinutes: 35, tight: true,
+    };
+    const { run } = flight({ enrich: async (leg) => ({ trackRecord: null, rotation: leg.flightNumber === 'EY101' ? tightInbound : null }) as never });
+    const got = await run('2026-10-10T10:00:00.000Z', { estimatedDeparture: '2026-10-10T12:45:00.000Z' });
+    expect(got).toEqual({ calls: ['PUT'], open: ['EY101 departure moved'] });
+    expect(store.listAlerts(1).map((a) => [a.title, a.pushed])).toContainEqual(["EY101's plane is running tight", false]);
   });
 });
 

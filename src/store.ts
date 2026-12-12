@@ -40,6 +40,8 @@ export interface UnsettledTell {
   dedupeKey: string | null;
   /** For an urgent tell: when its travel day ends, after which it should not ring. */
   ringsUntil: string | null;
+  /** What the tell is about (src/alerts.ts, Topic); null for tells written before topics were kept. */
+  topic: string | null;
   /** Not a tell but a mark that what its slot showed is over: nothing is put for it, and settling withdraws what came before. */
   clears: boolean;
 }
@@ -65,7 +67,7 @@ export interface Store {
    * Writes down the tell (its JSON) for one event before it is put in the inbox under `slot`.
    * One tell per event: when the event's dedupe key already has one, or the id is known, a no-op.
    */
-  recordTell(slot: string, id: string, content: string, dedupeKey: string, ringsUntil: string | null): void;
+  recordTell(slot: string, id: string, content: string, dedupeKey: string, ringsUntil: string | null, topic?: string | null): void;
   /** Writes down that what `slot` showed is over, for one event: newer in its slot than every tell before. */
   recordClear(slot: string, dedupeKey: string): void;
   /** Writes `old`'s event down again under a new id and content, newer in its slot, not urgent. */
@@ -122,7 +124,8 @@ CREATE TABLE IF NOT EXISTS tell (
   put INTEGER,
   dedupe_key TEXT,
   rings_until TEXT,
-  clears INTEGER NOT NULL DEFAULT 0
+  clears INTEGER NOT NULL DEFAULT 0,
+  topic TEXT
 );
 CREATE INDEX IF NOT EXISTS tell_slot ON tell (slot, withdrawn_at);
 `;
@@ -169,7 +172,7 @@ const newSlot = (slot: string): string | null => {
 // withdraws all but the newest of them.
 function migrateTellTable(db: InstanceType<typeof DatabaseSync>): void {
   const have = new Set((db.prepare('PRAGMA table_info(tell)').all() as { name: string }[]).map((c) => c.name));
-  for (const [name, type] of [['content', 'TEXT'], ['put', 'INTEGER'], ['dedupe_key', 'TEXT'], ['rings_until', 'TEXT'], ['clears', 'INTEGER NOT NULL DEFAULT 0']]) {
+  for (const [name, type] of [['content', 'TEXT'], ['put', 'INTEGER'], ['dedupe_key', 'TEXT'], ['rings_until', 'TEXT'], ['clears', 'INTEGER NOT NULL DEFAULT 0'], ['topic', 'TEXT']]) {
     if (!have.has(name)) db.exec(`ALTER TABLE tell ADD COLUMN ${name} ${type}`);
   }
   const rejoin = db.prepare('UPDATE tell SET slot = ? WHERE id = ?');
@@ -273,11 +276,11 @@ export function openStore(path: string): Store {
       db.prepare('INSERT OR IGNORE INTO alert (dedupe_key, sent_at, body, trip_id, title, event_at, pushed) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(event.dedupeKey, new Date().toISOString(), event.message, tripIdOf(event.dedupeKey), event.title, event.at ?? null, pushed ? 1 : 0);
     },
-    recordTell(slot, id, content, dedupeKey, ringsUntil) {
+    recordTell(slot, id, content, dedupeKey, ringsUntil, topic = null) {
       db.prepare(
-        `INSERT OR IGNORE INTO tell (id, slot, put_at, content, put, dedupe_key, rings_until) SELECT ?, ?, ?, ?, 0, ?, ?
+        `INSERT OR IGNORE INTO tell (id, slot, put_at, content, put, dedupe_key, rings_until, topic) SELECT ?, ?, ?, ?, 0, ?, ?, ?
          WHERE NOT EXISTS (SELECT 1 FROM tell WHERE dedupe_key = ?)`
-      ).run(id, slot, new Date().toISOString(), content, dedupeKey, ringsUntil, dedupeKey);
+      ).run(id, slot, new Date().toISOString(), content, dedupeKey, ringsUntil, topic, dedupeKey);
     },
     recordClear(slot, dedupeKey) {
       db.prepare(
@@ -286,17 +289,17 @@ export function openStore(path: string): Store {
       ).run(`clear:${dedupeKey}`, slot, new Date().toISOString(), dedupeKey, dedupeKey);
     },
     restateTell(old, id, content) {
-      db.prepare('INSERT OR IGNORE INTO tell (id, slot, put_at, content, put, dedupe_key) VALUES (?, ?, ?, ?, 0, ?)')
-        .run(id, old.slot, new Date().toISOString(), content, old.dedupeKey);
+      db.prepare('INSERT OR IGNORE INTO tell (id, slot, put_at, content, put, dedupe_key, topic) VALUES (?, ?, ?, ?, 0, ?, ?)')
+        .run(id, old.slot, new Date().toISOString(), content, old.dedupeKey, old.topic);
     },
     unsettledTells: (slot) =>
       (db.prepare(
-        `SELECT id, slot, content, put, dedupe_key, rings_until, clears, NOT EXISTS (SELECT 1 FROM tell later WHERE later.slot = t.slot AND later.rowid > t.rowid) AS newest
+        `SELECT id, slot, content, put, dedupe_key, rings_until, clears, topic, NOT EXISTS (SELECT 1 FROM tell later WHERE later.slot = t.slot AND later.rowid > t.rowid) AS newest
          FROM tell t WHERE withdrawn_at IS NULL AND (? IS NULL OR slot = ?) ORDER BY rowid`
-      ).all(slot ?? null, slot ?? null) as unknown as { id: string; slot: string; content: string | null; put: number | null; newest: number; dedupe_key: string | null; rings_until: string | null; clears: number }[])
+      ).all(slot ?? null, slot ?? null) as unknown as { id: string; slot: string; content: string | null; put: number | null; newest: number; dedupe_key: string | null; rings_until: string | null; clears: number; topic: string | null }[])
         .map((r) => ({
           id: r.id, slot: r.slot, content: r.content, put: r.put !== 0 || r.content === null, newest: r.newest === 1,
-          dedupeKey: r.dedupe_key, ringsUntil: r.rings_until, clears: r.clears === 1,
+          dedupeKey: r.dedupe_key, ringsUntil: r.rings_until, topic: r.topic, clears: r.clears === 1,
         })),
     markTellPut(id) {
       db.prepare('UPDATE tell SET put = 1 WHERE id = ?').run(id);
