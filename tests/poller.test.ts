@@ -267,7 +267,7 @@ describe('pollTrip blind-leg alerts', () => {
     await pollTrip(store.getTrip(trip.id)!, deps);
     const blind = sent.filter((e) => e.dedupeKey.endsWith(':blind'));
     expect(blind).toHaveLength(1);
-    expect(blind[0]).toMatchObject({ dedupeKey: 't1:EY102:2026-10-10:blind', slot: 't1:EY102@2026-10-10:blind', pressing: false });
+    expect(blind[0]).toMatchObject({ dedupeKey: 't1:EY102:2026-10-10:blind', slot: 't1:blind:EY102@2026-10-10', inbox: 'put', pressing: false });
     expect(blind[0].message).toContain('aeroapi: HTTP 401');
     store.close();
   });
@@ -294,11 +294,11 @@ describe('pollTrip blind-leg alerts', () => {
 });
 
 describe('pollTrip stale events', () => {
-  it('records but does not push milestones that happened more than two hours ago', async () => {
+  it('records milestones that happened more than two hours ago as not sent, still withdrawing what they end', async () => {
     const store = openStore(':memory:');
     const trip = store.addTrip('t', legs);
     const tookOff = { ...FLIGHTS.EY101, actualDeparture: '2026-10-10T11:30:00.000Z' };
-    const sent: string[] = [];
+    const sent: AlertEvent[] = [];
     const { deps } = makeDeps(store, {
       lookup: async (q) => {
         const r = fakeResult(q);
@@ -307,12 +307,12 @@ describe('pollTrip stale events', () => {
         }
         return r;
       },
-      notify: async (e) => { sent.push(e.dedupeKey); },
+      notify: async (e) => { sent.push(e); },
       now: () => new Date('2026-10-10T15:00:00.000Z'),
     });
     await pollTrip(trip, deps);
-    expect(sent).not.toContain('t1:EY101:takeoff');
-    expect(store.hasAlert('t1:EY101:takeoff')).toBe(true);
+    expect(sent.filter((e) => e.dedupeKey === 't1:EY101:takeoff').map((e) => e.inbox)).toEqual(['clear']);
+    expect(store.listAlerts(trip.id).find((a) => a.title === 'EY101 took off')).toMatchObject({ pushed: false });
     store.close();
   });
 });

@@ -1,10 +1,14 @@
 // Flight changes as tells in the owner's inbox (gfrmin/inbox-protocol; src/inbox.ts).
 //
-// Each alert event becomes one tell: the trip and what changed as its title, the detail as its
-// body. It is urgent -- it rings the owner's phone -- only when the event is pressing (cancelled,
+// One item per thing (inbox-protocol, "What an agent must do", 10 and 11): a flight leg, or a
+// connection, is a slot, and a slot shows at most one tell. An event that needs the owner becomes
+// the slot's tell -- the trip and what changed as its title, the detail as its body -- and the
+// tell before it is withdrawn in the same run. An event that ends what the tell said (the flight
+// left or landed, the connection is fine again) withdraws it and puts nothing. An event that needs
+// nothing from the owner (a plane assigned) leaves the inbox alone.
+//
+// A tell is urgent -- it rings the owner's phone -- only when the event is pressing (cancelled,
 // diverted, a tight connection, a moved departure) and today is a travel day for its trip.
-// A later event in the same slot (the same kind of change to the same flight, or to the same
-// connection) withdraws the tell before it.
 
 import type { AlertEvent } from './alerts.js';
 import { airportTimezone } from './airports.js';
@@ -67,7 +71,7 @@ export function tellOf(event: AlertEvent, { trip, view, now, baseUrl }: TellCont
 
 export type Notify = (event: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
 
-type TellStore = Pick<Store, 'recordTell' | 'restateTell' | 'unsettledTells' | 'markTellPut' | 'markTellWithdrawn'>;
+type TellStore = Pick<Store, 'recordTell' | 'recordClear' | 'restateTell' | 'unsettledTells' | 'markTellPut' | 'markTellWithdrawn'>;
 
 /** Statuses that say the tell itself can never be taken: it is set aside, not tried again. */
 const NEVER_TAKEN = new Set([400, 413]);
@@ -80,6 +84,8 @@ const NEVER_TAKEN = new Set([400, 413]);
  *    went through is never put, so a replaced urgent tell does not ring either.
  * 3. Every earlier tell of a slot whose newest is in is withdrawn. This also withdraws a tell
  *    whose put reached the inbox though its answer was lost, so a slot ends with one tell open.
+ *    When the newest is a clear, the slot ends with none, and the clear itself is then settled.
+ *    A clear was never in the inbox, so it is only marked, never withdrawn there.
  * A 400 or 413 sets the tell aside, said once. Anything else the inbox answers, or no answer,
  * throws and leaves the rest for the next poll, which says it again.
  */
@@ -101,13 +107,14 @@ async function settleTells(inbox: Inbox, store: TellStore, now: Date, log: (msg:
   const settled = store.unsettledTells(slot);
   const putNewest = new Set(settled.filter((t) => t.newest && t.put).map((t) => t.slot));
   for (const t of settled.filter((t) => !t.newest && putNewest.has(t.slot))) {
-    await inbox.withdraw(t.id);
+    if (!t.clears) await inbox.withdraw(t.id);
     store.markTellWithdrawn(t.id);
   }
+  for (const t of store.unsettledTells(slot).filter((t) => t.clears)) store.markTellWithdrawn(t.id);
 }
 
 export interface Teller {
-  /** Writes the event's tell down and settles its slot; throws when the inbox could not be reached. */
+  /** Writes down what the event does to its slot and settles the slot; throws when the inbox could not be reached. */
   notify: Notify;
   /** Settles every slot: what failed earlier is put or withdrawn now. Run once per poll. */
   settle: () => Promise<void>;
@@ -136,10 +143,15 @@ export function inboxTeller(
   };
   return {
     async notify(event, trip, view) {
-      const at = now();
-      const tell = tellOf(event, { trip, view, now: at, baseUrl });
-      const ringsUntil = tell.urgent ? travelDayEnds(trip, view, at)?.toISOString() ?? null : null;
-      store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey, ringsUntil);
+      if (event.inbox === 'none') return;
+      if (event.inbox === 'clear') {
+        store.recordClear(event.slot, event.dedupeKey);
+      } else {
+        const at = now();
+        const tell = tellOf(event, { trip, view, now: at, baseUrl });
+        const ringsUntil = tell.urgent ? travelDayEnds(trip, view, at)?.toISOString() ?? null : null;
+        store.recordTell(event.slot, ident('change', tell), JSON.stringify(tell), event.dedupeKey, ringsUntil);
+      }
       await oneAtATime(event.slot);
     },
     settle: () => oneAtATime(),

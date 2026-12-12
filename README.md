@@ -9,7 +9,9 @@ flighttruth is a small self-hosted server that watches your trips:
   board does.
 - It tells you of changes through your own
   [inbox](https://github.com/gfrmin/inbox-protocol): a cancellation, a diversion, a tight
-  connection or a moved departure rings your phone on a travel day; the rest waits on its page.
+  connection or a moved departure rings your phone on a travel day. Each flight shows as one
+  item there, replaced as its news changes and withdrawn once it has left or landed; what needs
+  nothing from you (a plane assigned, a step that went as planned) is only on the trip page.
 
 One person runs it for themselves and the people they travel with. It is not a multi-user service.
 
@@ -27,11 +29,14 @@ One person runs it for themselves and the people they travel with. It is not a m
 - **Live position** from the free ADS-B feeds (adsb.lol, adsb.fi, OpenSky). It searches by the
   plane's registration first, then by the callsign it actually broadcasts. Airlines often fly
   under callsigns unrelated to the flight number.
-- **Pushes that mean something.** Aircraft assigned or swapped, left the gate, took off, landed,
-  at the gate with the baggage belt, an arrival estimate that moved by 15 minutes or more, and a
-  connection that has become at risk. Each goes out once, and old news is never pushed.
+- **Pushes that mean something.** A cancellation, a diversion, a departure or arrival estimate
+  that moved by 15 minutes or more, a late inbound plane, and a connection that has become at
+  risk. One item per flight and per connection: the next change replaces it, and it is withdrawn
+  once the flight has left or landed, or the connection looks fine again. Old news is never
+  pushed. Aircraft assigned or swapped, left the gate, took off, landed and at the gate (with
+  the baggage belt) are on the trip page.
 - **A phone-first trip page.** One line on where things stand, a flight strip per leg, every
-  detail, and a timeline of what was pushed.
+  detail, and a timeline of every change, marked where it was pushed.
 
 ## Sources
 
@@ -68,7 +73,7 @@ src/aggregate.ts       reconciles values across sources, using the weights in sr
 src/trip.ts            the trip view: phases, milestones, connections and their risk
 src/enrich.ts          the plane's earlier flights that day, and the route's track record
 src/alerts.ts          turns view changes into alert events
-src/tells.ts           makes each event a tell in your inbox, and withdraws the one it replaces
+src/tells.ts           keeps one tell per flight and per connection in your inbox
 src/inbox.ts           the client for the inbox protocol (gfrmin/inbox-protocol, pinned tag)
 src/store.ts           SQLite (node:sqlite): trips, observations, sent alerts
 public/                the trip pages, plain ES modules with no build step

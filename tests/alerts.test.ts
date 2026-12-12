@@ -26,17 +26,17 @@ describe('diffTripViews', () => {
     expect(diffTripViews(1, null, deriveTripView([emptyLeg('EY101'), emptyLeg('EY102')]))).toEqual([]);
   });
 
-  it('announces an aircraft assignment', () => {
+  it('records an aircraft assignment, which needs nothing from the owner', () => {
     const events = diffTripViews(1, view(legA), view({ ...legA, tailNumber: 'A6-XAA' }));
     expect(events).toHaveLength(1);
     expect(events[0].dedupeKey).toBe('t1:EY101:tail:A6-XAA');
     expect(events[0].message).toContain('A6-XAA');
-    expect(events[0]).toMatchObject({ slot: 't1:EY101@2026-10-10:tail', pressing: false });
+    expect(events[0]).toMatchObject({ slot: 't1:EY101@2026-10-10', inbox: 'none', pressing: false });
   });
 
-  it('announces an aircraft swap in the same slot, not pressing', () => {
+  it('records an aircraft swap in the leg slot, putting nothing', () => {
     const events = diffTripViews(1, view({ ...legA, tailNumber: 'A6-XAA' }), view({ ...legA, tailNumber: 'A6-XCC' }));
-    expect(events.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY101:tail:A6-XCC', 't1:EY101@2026-10-10:tail', false]]);
+    expect(events.map((e) => [e.dedupeKey, e.slot, e.inbox, e.pressing])).toEqual([['t1:EY101:tail:A6-XCC', 't1:EY101@2026-10-10', 'none', false]]);
     expect(events[0].title).toBe('EY101 aircraft swapped');
   });
 
@@ -78,38 +78,38 @@ describe('diffTripViews', () => {
     expect(first[0].message).toBe('EY102 now expected HKG 09:20 Sun 11 Oct (20 min late)');
     expect(diffTripViews(1, late('2026-10-11T01:20:00.000Z'), late('2026-10-11T01:25:00.000Z'))).toEqual([]);
     expect(diffTripViews(1, view(legA), late('2026-10-11T01:05:00.000Z'))).toEqual([]);
-    expect(first[0]).toMatchObject({ slot: 't1:EY102@2026-10-10:eta', pressing: false });
+    expect(first[0]).toMatchObject({ slot: 't1:EY102@2026-10-10', inbox: 'put', pressing: false });
   });
 
   it('reports a moved departure once per 15-minute step, as pressing', () => {
     const late = (etd: string) => view(legA, { ...legB, estimatedDeparture: etd });
     const first = diffTripViews(1, view(legA), late('2026-10-10T17:40:00.000Z'));
-    expect(first.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY102:etd:2026-10-10T17:30', 't1:EY102@2026-10-10:etd', true]]);
+    expect(first.map((e) => [e.dedupeKey, e.slot, e.inbox, e.pressing])).toEqual([['t1:EY102:etd:2026-10-10T17:30', 't1:EY102@2026-10-10', 'put', true]]);
     expect(first[0].title).toBe('EY102 departure moved');
     expect(first[0].message).toBe('EY102 now expected to leave AUH 21:40 Sat 10 Oct (30 min late)');
     expect(diffTripViews(1, late('2026-10-10T17:40:00.000Z'), late('2026-10-10T17:44:00.000Z'))).toEqual([]);
     expect(diffTripViews(1, view(legA), late('2026-10-10T17:20:00.000Z'))).toEqual([]);
     const later = diffTripViews(1, late('2026-10-10T17:40:00.000Z'), late('2026-10-10T18:10:00.000Z'));
-    expect(later.map((e) => e.slot)).toEqual(['t1:EY102@2026-10-10:etd']);
+    expect(later.map((e) => e.dedupeKey)).toEqual(['t1:EY102:etd:2026-10-10T18:00']);
   });
 
   it('reports no moved departure once the leg is off the ground', () => {
     const gone = { ...legB, actualDeparture: '2026-10-10T17:50:00.000Z', estimatedDeparture: '2026-10-10T17:50:00.000Z' };
-    expect(diffTripViews(1, view(legA), view(legA, gone)).some((e) => e.slot.endsWith(':etd'))).toBe(false);
+    expect(diffTripViews(1, view(legA), view(legA, gone)).some((e) => e.dedupeKey.includes(':etd:'))).toBe(false);
   });
 
   it('warns when the connection becomes tight, and when it recovers', () => {
     const tight = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z' });
     const ok = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z' });
     const risk = diffTripViews(1, ok, tight).find((e) => e.dedupeKey.startsWith('t1:conn0:risk'))!;
-    expect(risk).toMatchObject({ dedupeKey: 't1:conn0:risk:30', slot: 't1:conn0', pressing: true });
+    expect(risk).toMatchObject({ dedupeKey: 't1:conn0:risk:30', slot: 't1:conn0', inbox: 'put', pressing: true });
     const recovered = diffTripViews(1, tight, ok).find((e) => e.dedupeKey.startsWith('t1:conn0:ok'))!;
-    expect(recovered).toMatchObject({ slot: 't1:conn0', pressing: false });
+    expect(recovered).toMatchObject({ slot: 't1:conn0', inbox: 'clear', pressing: false });
   });
 
   it('reports a cancellation as pressing', () => {
     const events = diffTripViews(1, view(legA), view({ ...legA, status: 'Cancelled' }));
-    expect(events.map((e) => [e.dedupeKey, e.slot, e.pressing])).toEqual([['t1:EY101:status:cancelled', 't1:EY101@2026-10-10:cancelled', true]]);
+    expect(events.map((e) => [e.dedupeKey, e.slot, e.inbox, e.pressing])).toEqual([['t1:EY101:status:cancelled', 't1:EY101@2026-10-10', 'put', true]]);
   });
 
   it('reports a diversion as pressing', () => {
@@ -123,8 +123,24 @@ describe('diffTripViews', () => {
       { ...legA, tailNumber: 'A6-XCC', actualDeparture: '2026-10-10T13:00:00.000Z', actualArrival: '2026-10-10T16:30:00.000Z', status: 'Diverted' },
       { ...legB, tailNumber: 'A6-XDD', status: 'Cancelled', estimatedDeparture: '2026-10-10T16:40:00.000Z', estimatedArrival: '2026-10-11T02:00:00.000Z' },
     );
-    const pressing = diffTripViews(1, before, after).filter((e) => e.pressing).map((e) => e.slot.split(':').at(-1)).sort();
-    expect(pressing).toEqual(['cancelled', 'conn0', 'diverted', 'etd']);
+    const pressing = diffTripViews(1, before, after).filter((e) => e.pressing).map((e) => e.title).sort();
+    expect(pressing).toEqual(['Connection at AUH is tight', 'EY101 diverted', 'EY102 cancelled', 'EY102 departure moved']);
+  });
+
+  it('withdraws the leg item at each milestone, since each one ends what it said', () => {
+    const before = view(legA);
+    const after = view({ ...legA, gateDeparture: '2026-10-10T12:10:00.000Z', actualDeparture: '2026-10-10T12:20:00.000Z', actualArrival: '2026-10-10T15:10:00.000Z', gateArrival: '2026-10-10T15:18:00.000Z' });
+    expect(diffTripViews(1, before, after).filter((e) => e.slot === 't1:EY101@2026-10-10').map((e) => [e.dedupeKey, e.inbox])).toEqual([
+      ['t1:EY101:pushback', 'clear'], ['t1:EY101:takeoff', 'clear'], ['t1:EY101:landed', 'clear'], ['t1:EY101:at-gate', 'clear'],
+    ]);
+  });
+
+  it('puts at most one item per leg from one diff: a cancellation over a moved departure over a moved arrival', () => {
+    const late = { ...legB, estimatedDeparture: '2026-10-10T17:40:00.000Z', estimatedArrival: '2026-10-11T01:40:00.000Z' };
+    const moved = diffTripViews(1, view(legA), view(legA, late));
+    expect(moved.map((e) => [e.dedupeKey, e.inbox])).toEqual([['t1:EY102:etd:2026-10-10T17:30', 'put'], ['t1:EY102:eta:2026-10-11T01:30', 'none']]);
+    const cancelled = diffTripViews(1, view(legA), view(legA, { ...late, status: 'Cancelled' }));
+    expect(cancelled.filter((e) => e.inbox === 'put').map((e) => e.dedupeKey)).toEqual(['t1:EY102:status:cancelled']);
   });
 
   it('emits nothing when nothing changed', () => {

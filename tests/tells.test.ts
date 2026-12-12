@@ -26,9 +26,8 @@ const legB: LegSnapshot = {
 const view = (a: LegSnapshot = legA, b: LegSnapshot = legB) => deriveTripView([a, b]);
 const BASE = view();
 
-// One event of each kind the brief names, plus the moved departure the urgent rule names.
+// One event of each kind that needs the owner, so puts a tell.
 const KINDS: Record<string, { after: TripView; pressing: boolean }> = {
-  'aircraft swap': { after: view({ ...legA, tailNumber: 'A6-XCC' }), pressing: false },
   'ETA moved': { after: view(legA, { ...legB, estimatedArrival: '2026-10-11T01:40:00.000Z' }), pressing: false },
   'departure moved': { after: view(legA, { ...legB, estimatedDeparture: '2026-10-10T17:40:00.000Z' }), pressing: true },
   cancelled: { after: view(legA, { ...legB, status: 'Cancelled' }), pressing: true },
@@ -123,6 +122,16 @@ describe('a flight change as a tell', () => {
     });
   }
 
+  it('puts nothing for a change that needs nothing from the owner', async () => {
+    const { trip, stub, notify } = setup(TRAVEL_DAY);
+    const swapped = view({ ...legA, tailNumber: 'A6-XCC' });
+    const [swap] = diffTripViews(1, BASE, swapped);
+    expect([swap.title, swap.inbox]).toEqual(['EY101 aircraft swapped', 'none']);
+    await notify(swap, trip, swapped);
+    expect(stub.calls).toEqual([]);
+    expect(store.unsettledTells()).toEqual([]);
+  });
+
   it('is never urgent on a day the trip does not travel, whatever the change', async () => {
     const { trip, stub, notify } = setup(WEEK_BEFORE);
     for (const kind of Object.keys(KINDS)) await notify(eventOf(kind), trip, KINDS[kind].after);
@@ -165,10 +174,10 @@ describe('the travel-day rule', () => {
   });
 });
 
-describe('a later change of the same kind', () => {
+describe('one item for one flight', () => {
   const eta = (at: string) => view(legA, { ...legB, estimatedArrival: at });
 
-  it('withdraws the earlier tell for the same flight', async () => {
+  it('withdraws the earlier tell for the same flight in the same run', async () => {
     const { trip, stub, notify } = setup(TRAVEL_DAY);
     const first = diffTripViews(1, BASE, eta('2026-10-11T01:40:00.000Z'))[0];
     const second = diffTripViews(1, eta('2026-10-11T01:40:00.000Z'), eta('2026-10-11T02:10:00.000Z'))[0];
@@ -186,14 +195,23 @@ describe('a later change of the same kind', () => {
     const ok = view({ ...legA, actualDeparture: '2026-10-10T13:00:00.000Z' });
     await notify(diffTripViews(1, ok, tight).find((e) => e.slot === 't1:conn0')!, trip, tight);
     await notify(diffTripViews(1, tight, ok).find((e) => e.slot === 't1:conn0')!, trip, ok);
-    expect([...stub.items.values()].map((i) => [JSON.parse(i.content).urgent ?? false, i.state])).toEqual([[true, 'withdrawn'], [false, 'open']]);
+    expect([...stub.items.values()].map((i) => [JSON.parse(i.content).urgent ?? false, i.state])).toEqual([[true, 'withdrawn']]);
+    expect(stub.calls.map((c) => c.method)).toEqual(['PUT', 'DELETE']);
+    expect(store.unsettledTells()).toEqual([]);
   });
 
-  it('leaves tells of other kinds, and of other flights, standing', async () => {
+  it('replaces each change to a flight with the next, and leaves other flights and connections standing', async () => {
     const { trip, stub, notify } = setup(TRAVEL_DAY);
     for (const kind of Object.keys(KINDS)) await notify(eventOf(kind), trip, KINDS[kind].after);
-    expect([...stub.items.values()].map((i) => i.state)).toEqual(Object.keys(KINDS).map(() => 'open'));
-    expect(stub.calls.every((c) => c.method === 'PUT')).toBe(true);
+    // ETA moved, departure moved and cancelled are all EY102: each replaces the one before.
+    expect([...stub.items.values()].map((i) => [JSON.parse(i.content).title.replace('Hong Kong: ', ''), i.state])).toEqual([
+      ['EY102 arrival estimate moved', 'withdrawn'],
+      ['EY102 departure moved', 'withdrawn'],
+      ['EY102 cancelled', 'open'],
+      ['EY101 diverted', 'open'],
+      ['Connection at AUH is tight', 'open'],
+    ]);
+    expect(stub.calls.map((c) => c.method)).toEqual(['PUT', 'PUT', 'DELETE', 'PUT', 'DELETE', 'PUT', 'PUT']);
   });
 
   it('withdraws an earlier tell whose put reached the inbox though its answer was lost', async () => {
@@ -262,15 +280,16 @@ describe('the poller with the inbox', () => {
     seq.next();
     stub.down('DELETE');
     await pollTrip(store.getTrip(trip.id)!, deps);
-    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'open'], ['Connection at AUH looks OK again', false, 'open']]);
+    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'open']]);
     stub.down();
     await pollTrip(store.getTrip(trip.id)!, deps);
-    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'withdrawn'], ['Connection at AUH looks OK again', false, 'open']]);
+    expect(connTells(stub)).toEqual([['Connection at AUH is tight', true, 'withdrawn']]);
+    expect(store.unsettledTells()).toEqual([]);
   });
 
-  it('puts a swap on a later poll when its put failed', async () => {
+  it('puts a moved departure on a later poll when its put failed', async () => {
     const { trip, stub, notify, settle } = setup(WEEK_BEFORE);
-    const seq = polls([{ EY101: legA, EY102: legB }, { EY101: { ...legA, tailNumber: 'A6-XCC' }, EY102: legB }]);
+    const seq = polls([{ EY101: legA, EY102: legB }, { EY101: { ...legA, estimatedDeparture: '2026-10-10T12:45:00.000Z' }, EY102: legB }]);
     const deps: PollerDeps = { store, notify, settle, now: () => WEEK_BEFORE, log: () => {}, lookup: seq.lookup };
     await pollTrip(trip, deps);
     seq.next();
@@ -279,7 +298,7 @@ describe('the poller with the inbox', () => {
     stub.down();
     await pollTrip(store.getTrip(trip.id)!, deps);
     const titles = [...stub.items.values()].map((i) => [JSON.parse(i.content).title, i.state]);
-    expect(titles).toEqual([['Hong Kong: EY101 aircraft assigned', 'withdrawn'], ['Hong Kong: EY101 aircraft swapped', 'open']]);
+    expect(titles).toEqual([['Hong Kong: EY101 departure moved', 'open']]);
   });
 
   it('never puts a tell that a later one in its slot replaced before it got through', async () => {
@@ -292,7 +311,64 @@ describe('the poller with the inbox', () => {
     stub.down();
     await pollTrip(store.getTrip(trip.id)!, deps);
     await pollTrip(store.getTrip(trip.id)!, deps);
-    expect(connTells(stub)).toEqual([['Connection at AUH looks OK again', false, 'open']]);
+    expect(connTells(stub)).toEqual([]);
+    expect(store.unsettledTells()).toEqual([]);
+  });
+
+  // The flight from the issue, poll by poll: every change is recorded on the trip page, but the
+  // inbox only ever shows one item for the flight, replaced in the run that saw the change.
+  it('leaves one item for one flight, from the first estimate to the gate', async () => {
+    const { trip, stub, notify, settle } = setup(TRAVEL_DAY);
+    let clock = TRAVEL_DAY;
+    let legNow: LegSnapshot = legA;
+    const deps: PollerDeps = {
+      store, notify, settle, now: () => clock, log: () => {},
+      lookup: async (q) => lookupOf({ EY101: legNow, EY102: legB })(q),
+    };
+    const open = () => [...stub.items.values()].filter((i) => i.state === 'open').map((i) => JSON.parse(i.content).title.replace('Hong Kong: ', ''));
+    const run = async (at: string, change: Partial<LegSnapshot>) => {
+      clock = new Date(at);
+      legNow = { ...legNow, ...change };
+      const before = stub.calls.length;
+      await pollTrip(store.getTrip(trip.id)!, deps);
+      return { calls: stub.calls.slice(before).map((c) => c.method), open: open() };
+    };
+    const steps = [
+      // the plane is assigned: the owner can do nothing about it
+      [await run('2026-10-10T08:00:00.000Z', {}), [], []],
+      // the arrival estimate moves a few minutes
+      [await run('2026-10-10T09:00:00.000Z', { estimatedArrival: '2026-10-10T15:25:00.000Z' }), [], []],
+      // the departure slips 40 minutes, and the arrival with it: one item, not two
+      [await run('2026-10-10T10:00:00.000Z', { estimatedDeparture: '2026-10-10T12:45:00.000Z', estimatedArrival: '2026-10-10T15:40:00.000Z' }), ['PUT'], ['EY101 departure moved']],
+      // it slips again: the new item, and the one before withdrawn, in the same run
+      [await run('2026-10-10T11:00:00.000Z', { estimatedDeparture: '2026-10-10T13:10:00.000Z', estimatedArrival: '2026-10-10T15:50:00.000Z' }), ['PUT', 'DELETE'], ['EY101 departure moved']],
+      // the aircraft is swapped
+      [await run('2026-10-10T11:05:00.000Z', { tailNumber: 'A6-XCC' }), [], ['EY101 departure moved']],
+      // it leaves the gate and takes off: the departure is no longer news
+      [await run('2026-10-10T13:20:00.000Z', { gateDeparture: '2026-10-10T13:05:00.000Z', actualDeparture: '2026-10-10T13:15:00.000Z' }), ['DELETE'], []],
+      // in the air, the arrival estimate moves on by a step
+      [await run('2026-10-10T14:00:00.000Z', { estimatedArrival: '2026-10-10T16:00:00.000Z' }), ['PUT'], ['EY101 arrival estimate moved']],
+      // it lands: the last item is withdrawn
+      [await run('2026-10-10T16:05:00.000Z', { actualArrival: '2026-10-10T15:58:00.000Z' }), ['DELETE'], []],
+      // at the gate
+      [await run('2026-10-10T16:15:00.000Z', { gateArrival: '2026-10-10T16:06:00.000Z' }), [], []],
+    ] as const;
+    expect(steps.map(([got]) => got)).toEqual(steps.map(([, calls, open]) => ({ calls, open })));
+    const timeline = store.listAlerts(trip.id).map((a) => [a.title, a.pushed]).reverse();
+    expect(timeline).toEqual([
+      ['EY101 aircraft assigned', false],
+      ['EY101 departure moved', true],
+      ['EY101 arrival estimate moved', false],
+      ['EY101 departure moved', true],
+      ['EY101 arrival estimate moved', false],
+      ['EY101 aircraft swapped', false],
+      ['EY101 left the gate', false],
+      ['EY101 took off', false],
+      ['EY101 arrival estimate moved', true],
+      ['EY101 landed', false],
+      ['EY101 at the gate', false],
+    ]);
+    expect(store.unsettledTells()).toEqual([]);
   });
 });
 

@@ -147,10 +147,37 @@ describe('the tell table', () => {
     store.recordTell('t1:conn0', 'change.0000000000000002', '{"title":"t"}', 't1:conn0:ok:60', null);
     store.recordTell('t1:conn0', 'change.0000000000000003', '{"title":"u"}', 't1:conn0:ok:60', null);
     expect(store.unsettledTells('t1:conn0')).toEqual([
-      { id: 'change.0000000000000001', slot: 't1:conn0', content: null, put: true, newest: false, dedupeKey: null, ringsUntil: null },
-      { id: 'change.0000000000000002', slot: 't1:conn0', content: '{"title":"t"}', put: false, newest: true, dedupeKey: 't1:conn0:ok:60', ringsUntil: null },
+      { id: 'change.0000000000000001', slot: 't1:conn0', content: null, put: true, newest: false, dedupeKey: null, ringsUntil: null, clears: false },
+      { id: 'change.0000000000000002', slot: 't1:conn0', content: '{"title":"t"}', put: false, newest: true, dedupeKey: 't1:conn0:ok:60', ringsUntil: null, clears: false },
     ]);
     store.close();
     rmSync(dir, { recursive: true });
+  });
+
+  it("moves tells from a leg's old slots, one per kind of change, into the leg's one slot, keeping their order", () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ft-tell-'));
+    const path = join(dir, 'old.db');
+    const before = openStore(path);
+    for (const [n, slot] of [[1, 't1:EY101@2026-10-10:eta'], [2, 't1:EY101@2026-10-10:inbound-tight'], [3, 't1:conn0'], [4, 't1:EY101@2026-10-10:at-gate'], [5, 't1:EY101@2026-10-10:blind']] as const) {
+      before.recordTell(slot, `change.000000000000000${n}`, '{"title":"t"}', `k${n}`, null);
+      before.markTellPut(`change.000000000000000${n}`);
+    }
+    before.close();
+    const store = openStore(path);
+    expect(store.unsettledTells().map((t) => [t.id.at(-1), t.slot, t.newest])).toEqual([
+      ['1', 't1:EY101@2026-10-10', false], ['2', 't1:EY101@2026-10-10', false], ['3', 't1:conn0', true], ['4', 't1:EY101@2026-10-10', true],
+      ['5', 't1:blind:EY101@2026-10-10', true],
+    ]);
+    store.close();
+    rmSync(dir, { recursive: true });
+  });
+
+  it('writes a clear down once per event, already counted as put', () => {
+    const store = openStore(':memory:');
+    store.recordTell('t1:EY101@2026-10-10', 'change.0000000000000001', '{"title":"t"}', 't1:EY101:etd:x', null);
+    store.recordClear('t1:EY101@2026-10-10', 't1:EY101:takeoff');
+    store.recordClear('t1:EY101@2026-10-10', 't1:EY101:takeoff');
+    expect(store.unsettledTells().map((t) => [t.put, t.newest, t.clears])).toEqual([[false, false, false], [true, true, true]]);
+    store.close();
   });
 });

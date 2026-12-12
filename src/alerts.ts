@@ -1,9 +1,20 @@
 import type { LegView, LocalTime, TripView } from './trip.js';
 
+/**
+ * What an event does to its slot's one item in the inbox (inbox-protocol, rules 10 and 11):
+ * - `put`: it needs the owner, so it becomes the slot's item, and the item before is withdrawn;
+ * - `clear`: what the slot's item said is over (the flight left, landed, the connection is fine
+ *   again), so the item is withdrawn and nothing is put;
+ * - `none`: it needs nothing from the owner and leaves the item as it is (the trip page still
+ *   shows it).
+ */
+export type InboxEffect = 'put' | 'clear' | 'none';
+
 export interface AlertEvent {
   dedupeKey: string;
-  /** What this event is a change of: a later event in the same slot replaces it in the inbox. */
+  /** What this event is about: one flight leg, or one connection. A slot shows at most one item. */
   slot: string;
+  inbox: InboxEffect;
   title: string;
   message: string;
   /** Rings the owner when it happens on a travel day (cancelled, diverted, a tight connection, a moved departure). */
@@ -19,9 +30,16 @@ function delayPhrase(scheduled: LocalTime | null, best: LocalTime | null): strin
   return minutes > 0 ? ` (${minutes} min late)` : ` (${-minutes} min early)`;
 }
 
-/** The slot of a change to one leg: the trip, the flight on its date, and the kind of change. */
-export const legSlot = (tripId: number, leg: Pick<LegView, 'flightNumber' | 'date'>, kind: string): string =>
-  `t${tripId}:${leg.flightNumber}@${leg.date}:${kind}`;
+/** The slot of one leg: the trip and the flight on its date. Every change to the leg shares it. */
+export const legSlot = (tripId: number, leg: Pick<LegView, 'flightNumber' | 'date'>): string =>
+  `t${tripId}:${leg.flightNumber}@${leg.date}`;
+
+/**
+ * The slot for "no source can see this leg": news about the watcher, not the flight, so it does
+ * not replace what the leg's own slot shows (a flight that is cancelled may drop out of sources).
+ */
+export const blindSlot = (tripId: number, leg: Pick<LegView, 'flightNumber' | 'date'>): string =>
+  `t${tripId}:blind:${leg.flightNumber}@${leg.date}`;
 
 function tailEvents(tripId: number, prev: LegView | undefined, next: LegView): AlertEvent[] {
   if (!next.tailNumber || next.tailNumber === prev?.tailNumber) return [];
@@ -29,7 +47,8 @@ function tailEvents(tripId: number, prev: LegView | undefined, next: LegView): A
   const type = next.aircraftType ? ` (${next.aircraftType})` : '';
   return [{
     dedupeKey: `t${tripId}:${next.flightNumber}:tail:${next.tailNumber}`,
-    slot: legSlot(tripId, next, 'tail'),
+    slot: legSlot(tripId, next),
+    inbox: 'none', // the owner can do nothing about which plane flies
     title: swapped ? `${next.flightNumber} aircraft swapped` : `${next.flightNumber} aircraft assigned`,
     message: swapped
       ? `${next.flightNumber} now flies on ${next.tailNumber}${type}, was ${prev!.tailNumber}`
@@ -41,13 +60,15 @@ function tailEvents(tripId: number, prev: LegView | undefined, next: LegView): A
 const atGate = (gate: string | null | undefined, terminal: string | null | undefined): string =>
   [gate && `gate ${gate}`, terminal && `terminal ${terminal}`].filter(Boolean).join(', ');
 
-// One event per milestone, each told once: pushback and arrival at the gate are compared with
+// One event per milestone, each recorded once: pushback and arrival at the gate are compared with
 // the (gate-time) schedule; takeoff and landing are runway times, so they get no delay phrase.
+// A milestone is a step going as planned, so it puts nothing; each one ends what an item about
+// the leg's departure or arrival said, so it withdraws that item.
 function milestoneEvents(tripId: number, prev: LegView | undefined, next: LegView): AlertEvent[] {
   const { flightNumber: f, milestones: m } = next;
   const was = prev?.milestones;
   const event = (kind: string, title: string, message: string, time: LocalTime): AlertEvent => ({
-    dedupeKey: `t${tripId}:${f}:${kind}`, slot: legSlot(tripId, next, kind), title: `${f} ${title}`, message, pressing: false, at: time.utc,
+    dedupeKey: `t${tripId}:${f}:${kind}`, slot: legSlot(tripId, next), inbox: 'clear', title: `${f} ${title}`, message, pressing: false, at: time.utc,
   });
   const events: AlertEvent[] = [];
   if (m.pushback && !was?.pushback) {
@@ -91,7 +112,8 @@ function estimateEvents(tripId: number, prev: LegView | undefined, next: LegView
     if (prevEta && estimateBucket(prevEta.utc) === bucket) return [];
     return [{
       dedupeKey: `t${tripId}:${next.flightNumber}:${kind}:${bucket}`,
-      slot: legSlot(tripId, next, kind),
+      slot: legSlot(tripId, next),
+      inbox: 'put' as const,
       title: `${next.flightNumber} ${title}`,
       message: `${next.flightNumber} ${verb} ${next[place] ?? ''} ${eta.local}${delayPhrase(scheduled, eta)}`,
       pressing,
@@ -108,7 +130,8 @@ function disruptionEvents(tripId: number, prev: LegView | undefined, next: LegVi
   return DISRUPTIONS.filter(({ pattern }) => pattern.test(next.status ?? '') && !pattern.test(prev?.status ?? ''))
     .map(({ kind }) => ({
       dedupeKey: `t${tripId}:${next.flightNumber}:status:${kind}`,
-      slot: legSlot(tripId, next, kind),
+      slot: legSlot(tripId, next),
+      inbox: 'put' as const,
       title: `${next.flightNumber} ${kind}`,
       message: `${next.flightNumber} ${next.origin ?? '?'} → ${next.destination ?? '?'} is reported ${next.status}`,
       pressing: true,
@@ -124,6 +147,7 @@ function connectionEvents(tripId: number, prev: TripView | null, next: TripView)
       ? [{
           dedupeKey: `t${tripId}:conn${i}:risk:${bucket}`,
           slot: `t${tripId}:conn${i}`,
+          inbox: 'put',
           title: `Connection at ${conn.atAirport ?? '?'} is tight`,
           message: `Only ${conn.bestMinutes} min to connect at ${conn.atAirport ?? '?'} (scheduled ${conn.scheduledMinutes ?? '?'} min)`,
           pressing: true,
@@ -131,6 +155,7 @@ function connectionEvents(tripId: number, prev: TripView | null, next: TripView)
       : [{
           dedupeKey: `t${tripId}:conn${i}:ok:${bucket}`,
           slot: `t${tripId}:conn${i}`,
+          inbox: 'clear', // good news needs nothing from the owner: the tight item goes
           title: `Connection at ${conn.atAirport ?? '?'} looks OK again`,
           message: `${conn.bestMinutes} min to connect at ${conn.atAirport ?? '?'}`,
           pressing: false,
@@ -138,13 +163,21 @@ function connectionEvents(tripId: number, prev: TripView | null, next: TripView)
   });
 }
 
+/**
+ * One leg's events, of which at most one puts: the first that does, so a cancellation outranks a
+ * moved departure, which outranks a moved arrival. The others still reach the trip page.
+ */
+export const onePut = (events: AlertEvent[]): AlertEvent[] => {
+  const first = events.findIndex((e) => e.inbox === 'put');
+  return events.map((e, i) => (e.inbox === 'put' && i !== first ? { ...e, inbox: 'none' } : e));
+};
+
 /** Pure diff of two trip views into alert events. Deduping against already-sent alerts is the poller's job. */
 export function diffTripViews(tripId: number, prev: TripView | null, next: TripView): AlertEvent[] {
   const legEvents = next.legs.flatMap((leg, i) => [
     ...tailEvents(tripId, prev?.legs[i], leg),
     ...milestoneEvents(tripId, prev?.legs[i], leg),
-    ...estimateEvents(tripId, prev?.legs[i], leg),
-    ...disruptionEvents(tripId, prev?.legs[i], leg),
+    ...onePut([...disruptionEvents(tripId, prev?.legs[i], leg), ...estimateEvents(tripId, prev?.legs[i], leg)]),
   ]);
   return [...legEvents, ...connectionEvents(tripId, prev, next)];
 }

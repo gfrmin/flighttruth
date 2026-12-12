@@ -3,7 +3,7 @@ import type { FlightLookupResult } from './lookupFlight.js';
 import type { FlightQuery } from './types.js';
 import { airportTimezone } from './airports.js';
 import { deriveTripView, snapshotFromLookup, type LegSnapshot, type TripView } from './trip.js';
-import { diffTripViews, legSlot, type AlertEvent } from './alerts.js';
+import { blindSlot, diffTripViews, legSlot, type AlertEvent } from './alerts.js';
 import type { CallsignLookup, LivePosition, PositionLookup } from './livePosition.js';
 import type { EnrichInput, LegExtras } from './enrich.js';
 
@@ -12,7 +12,7 @@ export interface PollerDeps {
   lookup: (q: FlightQuery) => Promise<FlightLookupResult>;
   /** Retries what earlier polls could not tell (src/tells.ts); run once per poll. */
   settle?: () => Promise<void>;
-  /** Tells the owner of an event (src/tells.ts); throws when it could not, so the event is raised again. */
+  /** Brings the event's slot in the inbox in line with it (src/tells.ts); throws when it could not, so the event is raised again. */
   notify: (e: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
   now: () => Date;
   log: (msg: string) => void;
@@ -177,7 +177,8 @@ function inboundEvents(trip: Trip, view: TripView): AlertEvent[] {
     const late = inbound.arrivalDelay != null && inbound.arrivalDelay > 5 ? ` (${inbound.arrivalDelay} min late)` : '';
     return [{
       dedupeKey: `t${trip.id}:${leg.flightNumber}:${leg.date}:inbound-tight:${inbound.flight}`,
-      slot: legSlot(trip.id, leg, 'inbound-tight'),
+      slot: legSlot(trip.id, leg),
+      inbox: 'put',
       title: `${leg.flightNumber}'s plane is running tight`,
       message: `${leg.tailNumber ?? 'The plane'} ${lands}${late} on ${inbound.flight ?? 'its previous flight'} from ${inbound.origin ?? '?'}: ${rot.turnMinutes} min to turn around before ${leg.flightNumber}, needs about ${rot.minTurnMinutes}. Expect a late departure.`,
       pressing: false,
@@ -208,14 +209,15 @@ function blindEvent(trip: Trip, leg: TripLeg, poll: LegPoll, now: Date): AlertEv
   if (now.getTime() < day - DAY || now.getTime() >= day + 2 * DAY) return [];
   return [{
     dedupeKey: `t${trip.id}:${leg.flightNumber}:${leg.date}:blind`,
-    slot: legSlot(trip.id, leg, 'blind'),
+    slot: blindSlot(trip.id, leg),
+    inbox: 'put',
     title: `No data on ${leg.flightNumber}`,
     message: `flighttruth can't see ${leg.flightNumber} on ${leg.date}: ${poll.blindBecause}`,
     pressing: false,
   }];
 }
 
-// A milestone older than this is history, not news: it is marked sent without a tell (e.g. a
+// A milestone older than this is history, not news: it is recorded without a tell (e.g. a
 // trip added mid-journey, or a view saved before that milestone was tracked).
 const STALE_EVENT_MS = 2 * HOUR;
 
@@ -225,15 +227,16 @@ export async function pollTrip(trip: Trip, deps: PollerDeps): Promise<TripView> 
   const view = deriveTripView(polls.map((p) => p.snapshot));
   const blind = trip.legs.flatMap((leg, i) => blindEvent(trip, leg, polls[i], deps.now()));
 
-  for (const event of [...pendingEvents(trip, view), ...blind, ...inboundEvents(trip, view)]) {
+  // A leg's later put replaces its earlier one, so the airline's own news comes after the guess
+  // from the inbound plane.
+  for (const event of [...inboundEvents(trip, view), ...blind, ...pendingEvents(trip, view)]) {
     if (deps.store.hasAlert(event.dedupeKey)) continue;
-    if (event.at && deps.now().getTime() - Date.parse(event.at) > STALE_EVENT_MS) {
-      deps.store.recordAlert(event, false);
-      continue;
-    }
+    // Old news puts nothing, but what it ends is still withdrawn.
+    const stale = !!event.at && deps.now().getTime() - Date.parse(event.at) > STALE_EVENT_MS;
+    const told: AlertEvent = stale && event.inbox === 'put' ? { ...event, inbox: 'none' } : event;
     try {
-      await deps.notify(event, trip, view);
-      deps.store.recordAlert(event, true);
+      await deps.notify(told, trip, view);
+      deps.store.recordAlert(event, told.inbox === 'put');
     } catch (err) {
       deps.log(`trip ${trip.id}: notify ${event.dedupeKey} failed: ${(err as Error).message}`);
     }
