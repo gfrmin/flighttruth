@@ -127,7 +127,7 @@ function timelineItem(alert) {
     el('div', {},
       alert.title ? el('strong', {}, alert.title) : '',
       el('div', { class: alert.title ? 'hint' : null }, alert.message),
-      alert.pushed ? '' : el('div', { class: 'hint' }, 'Not sent: it was already old news when first seen.')));
+      alert.pushed ? '' : el('div', { class: 'hint' }, 'Not sent to the inbox: it needed nothing from you, or was old news when first seen.')));
 }
 
 function footerText(trip) {
