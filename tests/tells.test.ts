@@ -592,6 +592,14 @@ describe('a trip no longer watched', () => {
     expect(store.unsettledTells()).toEqual([]);
   });
 
+  it("ends only the trip's own slots, not those of a trip whose id starts with the same digits", async () => {
+    const { trip, stub, endTrip } = setup(TRAVEL_DAY);
+    leftover(stub, 't1:EY101@2026-10-10', ['a1']);
+    leftover(stub, 't12:EY406@2026-10-11', ['d1']);
+    await endTrip(trip.id);
+    expect(states(stub)).toEqual({ a1: 'withdrawn', d1: 'open' });
+  });
+
   it('clears a trip watched again and ended again', async () => {
     const { trip, stub, notify, endTrip } = setup(TRAVEL_DAY);
     await notify(eventOf('cancelled'), trip, KINDS.cancelled.after);
