@@ -10,8 +10,10 @@ import type { EnrichInput, LegExtras } from './enrich.js';
 export interface PollerDeps {
   store: Store;
   lookup: (q: FlightQuery) => Promise<FlightLookupResult>;
-  /** Retries what earlier polls could not tell (src/tells.ts); run once per poll. */
+  /** Retries what earlier polls could not tell (src/tells.ts); run once per poll and once per tick. */
   settle?: () => Promise<void>;
+  /** Withdraws every item of a trip that is no longer watched (src/tells.ts); throws when it could not. */
+  endTrip?: (tripId: number) => Promise<void>;
   /** Brings the event's slot in the inbox in line with it (src/tells.ts); throws when it could not, so the event is raised again. */
   notify: (e: AlertEvent, trip: Trip, view: TripView) => Promise<void>;
   now: () => Date;
@@ -260,7 +262,7 @@ export async function pollTrip(trip: Trip, deps: PollerDeps): Promise<TripView> 
 export interface TripPoller {
   /** Polls one trip now; joins a poll of that trip already in flight instead of starting a second. */
   pollNow(tripId: number): Promise<void>;
-  /** Polls due active trips every tick, one at a time. Returns a stop function. */
+  /** Polls due active trips every tick, one at a time, then ends stopped trips' items and settles every slot. Ticks once at start. Returns a stop function. */
   start(tickMs?: number): () => void;
 }
 
@@ -287,6 +289,20 @@ export function createTripPoller(deps: PollerDeps): TripPoller {
       } catch (err) {
         deps.log(`trip ${trip.id}: poll failed: ${(err as Error).message}`);
       }
+    }
+    // A trip no longer watched (finished, or stopped by the owner) is polled no more, so its
+    // items are withdrawn here, and every slot is settled here too, polled or not.
+    for (const trip of deps.store.listTrips().filter((t) => !t.active)) {
+      try {
+        await deps.endTrip?.(trip.id);
+      } catch (err) {
+        deps.log(`trip ${trip.id}: withdrawing its items failed: ${(err as Error).message}`);
+      }
+    }
+    try {
+      await deps.settle?.();
+    } catch (err) {
+      deps.log(`settling tells failed: ${(err as Error).message}`);
     }
   };
 

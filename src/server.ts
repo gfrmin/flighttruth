@@ -200,7 +200,7 @@ export function ownerNotify(
   readFile: (path: string) => string = (path) => readFileSync(path, 'utf8'),
 ): Teller {
   const url = env.INBOX_URL;
-  if (!url) return { notify: async (e) => log(`[no INBOX_URL] ${e.title}: ${e.message}`), settle: async () => {} };
+  if (!url) return { notify: async (e) => log(`[no INBOX_URL] ${e.title}: ${e.message}`), settle: async () => {}, endTrip: async () => {} };
   const dir = env.CREDENTIALS_DIRECTORY;
   if (!dir) throw new Error(`INBOX_URL is set but there is no ${INBOX_CREDENTIAL} credential (CREDENTIALS_DIRECTORY is unset)`);
   return inboxTeller(createInbox(url, readFile(join(dir, INBOX_CREDENTIAL))), store, now, baseUrl, log);
