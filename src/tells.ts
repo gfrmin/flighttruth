@@ -8,6 +8,8 @@
 // any tell, a connection fine again ends its tell. An event that needs nothing from the owner (a
 // plane assigned) leaves the inbox alone. While a flight is cancelled or diverted, only news of
 // that touches its tell (src/alerts.ts, heldByDisruption).
+// A trip no longer watched -- finished, or stopped by the owner -- needs nothing more from them,
+// so every one of its tells is withdrawn (endTrip).
 //
 // A tell is urgent -- it rings the owner's phone -- only when the event is pressing (cancelled,
 // diverted, a tight connection, a moved departure) and today is a travel day for its trip.
@@ -118,8 +120,10 @@ async function settleTells(inbox: Inbox, store: TellStore, now: Date, log: (msg:
 export interface Teller {
   /** Writes down what the event does to its slot and settles the slot; throws when the inbox could not be reached. */
   notify: Notify;
-  /** Settles every slot: what failed earlier is put or withdrawn now. Run once per poll. */
+  /** Settles every slot: what failed earlier is put or withdrawn now. Run once per tick and per poll. */
   settle: () => Promise<void>;
+  /** Withdraws every item of a trip that has ended; throws when the inbox could not be reached. */
+  endTrip: (tripId: number) => Promise<void>;
 }
 
 /**
@@ -160,5 +164,13 @@ export function inboxTeller(
       await oneAtATime(event.slot);
     },
     settle: () => oneAtATime(),
+    // Nothing about a trip that is over needs the owner (inbox-protocol, rule 10), so each of its
+    // slots gets a clear. The clear is keyed to the tell it ends, so a trip watched again and
+    // ended again is cleared again.
+    async endTrip(tripId) {
+      const shown = store.unsettledTells().filter((t) => t.newest && !t.clears && t.slot.startsWith(`t${tripId}:`));
+      for (const t of shown) store.recordClear(t.slot, `ended:${t.id}`);
+      if (shown.length > 0) await oneAtATime();
+    },
   };
 }

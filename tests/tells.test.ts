@@ -6,7 +6,7 @@ import { createInbox, type State } from '../src/inbox.js';
 import { openStore, type Store, type Trip } from '../src/store.js';
 import { inboxTeller, isTravelDay, tellOf, travelDayEnds } from '../src/tells.js';
 import { ownerNotify } from '../src/server.js';
-import { pollTrip, type PollerDeps } from '../src/poller.js';
+import { createTripPoller, pollTrip, type PollerDeps } from '../src/poller.js';
 import { deriveTripView, type LegSnapshot, type TripView } from '../src/trip.js';
 
 // An invented two-leg trip: TLV → AUH → HKG on 2026-10-10.
@@ -527,6 +527,79 @@ describe('settling', () => {
     stub.down();
     await settle();
     expect([...stub.items.values()].map((i) => i.state)).toEqual(['open']);
+  });
+});
+
+describe('a trip no longer watched', () => {
+  // Items left in the inbox from before one slot per flight: several open at once in one slot.
+  const leftover = (stub: ReturnType<typeof stubInbox>, slot: string, ids: string[]) => {
+    for (const id of ids) {
+      store.recordTell(slot, id, JSON.stringify({ title: id }), `${slot}:${id}`, null, 'flight');
+      store.markTellPut(id);
+      stub.items.set(id, { content: JSON.stringify({ title: id }), state: 'open' });
+    }
+  };
+  const states = (stub: ReturnType<typeof stubInbox>) => Object.fromEntries([...stub.items].map(([id, i]) => [id, i.state]));
+  const startPoller = (teller: Pick<PollerDeps, 'notify' | 'settle' | 'endTrip'>, logged: string[] = []) =>
+    createTripPoller({
+      store, ...teller, now: () => TRAVEL_DAY, log: (m) => logged.push(m),
+      lookup: async () => { throw new Error('no trip is due, so nothing is looked up'); },
+    }).start(5);
+
+  it('withdraws every slot of a finished trip at startup, and leaves an active trip one item per slot', async () => {
+    const { trip, stub, notify, settle, endTrip } = setup(TRAVEL_DAY);
+    const active = store.addTrip('Bangkok', [{ flightNumber: 'EY406', date: '2026-10-11' }]);
+    store.saveTripState(active.id, BASE, '2026-10-11T00:00:00.000Z'); // watched, not due yet
+    store.setTripActive(trip.id, false);
+    store.saveTripState(trip.id, BASE, null); // finished: no next poll
+    leftover(stub, 't1:EY101@2026-10-10', ['a1', 'a2', 'a3']);
+    leftover(stub, 't1:EY102@2026-10-10', ['b1']);
+    leftover(stub, 't1:conn0', ['c1']);
+    leftover(stub, `t${active.id}:EY406@2026-10-11`, ['d1', 'd2']);
+
+    const stop = startPoller({ notify, settle, endTrip });
+    await vi.waitFor(() => expect(store.unsettledTells().map((t) => t.id)).toEqual(['d2']));
+    stop();
+    expect(states(stub)).toEqual({
+      a1: 'withdrawn', a2: 'withdrawn', a3: 'withdrawn', b1: 'withdrawn', c1: 'withdrawn',
+      d1: 'withdrawn', d2: 'open',
+    });
+    expect(stub.calls.filter((c) => c.method === 'PUT')).toEqual([]); // ending a trip puts nothing
+  });
+
+  it('withdraws the items of a trip the owner stopped watching', async () => {
+    const { trip, stub, notify, settle, endTrip } = setup(TRAVEL_DAY);
+    leftover(stub, 't1:EY101@2026-10-10', ['a1']);
+    store.saveTripState(trip.id, BASE, '2026-10-10T09:00:00.000Z');
+    store.setTripActive(trip.id, false); // stopped before it was over: it still has a next poll
+    const stop = startPoller({ notify, settle, endTrip });
+    await vi.waitFor(() => expect(states(stub)).toEqual({ a1: 'withdrawn' }));
+    stop();
+  });
+
+  it('tries again on the next tick when the inbox could not be reached', async () => {
+    const { trip, stub, notify, settle, endTrip } = setup(TRAVEL_DAY);
+    leftover(stub, 't1:EY101@2026-10-10', ['a1', 'a2']);
+    store.setTripActive(trip.id, false);
+    stub.down('DELETE');
+    const logged: string[] = [];
+    const stop = startPoller({ notify, settle, endTrip }, logged);
+    await vi.waitFor(() => expect(logged.some((m) => m.startsWith('trip 1: withdrawing its items failed'))).toBe(true));
+    expect(states(stub)).toEqual({ a1: 'open', a2: 'open' });
+    stub.down();
+    await vi.waitFor(() => expect(states(stub)).toEqual({ a1: 'withdrawn', a2: 'withdrawn' }));
+    stop();
+    expect(store.unsettledTells()).toEqual([]);
+  });
+
+  it('clears a trip watched again and ended again', async () => {
+    const { trip, stub, notify, endTrip } = setup(TRAVEL_DAY);
+    await notify(eventOf('cancelled'), trip, KINDS.cancelled.after);
+    await endTrip(trip.id);
+    await notify(eventOf('ETA moved'), trip, KINDS['ETA moved'].after); // the same flight's slot
+    await endTrip(trip.id);
+    expect([...stub.items.values()].map((i) => i.state)).toEqual(['withdrawn', 'withdrawn']);
+    expect(store.unsettledTells()).toEqual([]);
   });
 });
 
