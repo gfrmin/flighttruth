@@ -28,12 +28,25 @@ by design. They look for it in `$LIFE_AGENT_KB`, or in `~/.life-agent/kb` when t
 unset.
 
 The commit hook reads the staged files. The push hook reads every commit, merges too,
-that no branch of the remote has yet, as far as this clone knows. A hit in a commit
+that no branch of the remote has. It asks the remote first, less than a second on GitHub;
+when the remote does not answer, the push is refused. A hit in a commit
 (`commit:path:line`) stays until that commit is rewritten, also when a later one fixed it.
 
 Exempt a reviewed false positive with an inline `PII-OK` marker on that line. Use
 it sparingly: it exempts the *whole line from every shape* (never from the denylist),
 so prefer a `pii-path-allow.txt` entry when the issue is only a path shape.
+
+**A picture or a font** (`.png`, `.jpg`, `.ico`, `.woff2`; `_PICTURE_SUFFIXES` has them all)
+goes through, but the guard cannot read it and prints a line that says so. Look at it
+before you commit it: no real trip, no name, no place in the photo's own details (EXIF). Any
+other file with a NUL byte in it is refused, a PDF too. If one must go in, read it, then
+add its full path to `_SKIP_PATHS` in the script.
+
+**Known false alarms.** Reword the line, or mark it:
+- a street that ends in "Dr", with a capital after it: that looks the same as a doctor's
+  name. A comma helps ("N Harbor Dr, San Diego");
+- a range of two numbers of four digits, when nothing says what they are. A unit after it
+  helps, or one of these words right before it: altitude, height, ports, HKD, USD, EUR, GBP.
 
 `tests/piiCheck.test.ts` (part of `npm test`) has for each shape a made-up line that must
 be blocked, and the ordinary flight text that must not be. Add a line there first when you

@@ -14,7 +14,7 @@ const guard = join(hooks, 'pii_check.py');
 const newDir = () => mkdtempSync(join(tmpdir(), 'pii-check-'));
 let dir = '';
 
-function run(cmd: string, args: string[], cwd: string) {
+function run(cmd: string, args: string[], cwd: string, input = '') {
   // Nothing of the machine that runs the tests: no git settings, no private list.
   const env = {
     PATH: process.env.PATH,
@@ -27,7 +27,7 @@ function run(cmd: string, args: string[], cwd: string) {
     GIT_COMMITTER_NAME: 'Test',
     GIT_COMMITTER_EMAIL: 'test@example.com',
   };
-  const { status, stdout, stderr } = spawnSync(cmd, args, { cwd, env, encoding: 'utf8' });
+  const { status, stdout, stderr } = spawnSync(cmd, args, { cwd, env, input, encoding: 'utf8' });
   return { status, out: stdout + stderr };
 }
 
@@ -57,13 +57,29 @@ it('blocks each shape', () => {
     ['hk-phone-shape', '{"phone": "91234567"}'], // PII-OK
     ['hk-phone-shape', 'Mobile no. 91234567'], // PII-OK
     ['hk-phone-shape', 'Tel: 2130 2245'], // PII-OK
+    ['hk-phone-shape', 'Fax: 91234567'], // PII-OK
+    ['hk-phone-shape', 'cell 91234567'], // PII-OK
+    ['hk-phone-shape', 'MOB 5234 1530'], // PII-OK
+    ['hk-phone-shape', 'KLM 5234 1530, call 9123 4567'], // PII-OK
+    ['hk-phone-shape', 'KLM 9123-4567'], // PII-OK
+    ['hk-phone-shape', 'about flight 9123 4567'], // PII-OK
+    ['hk-phone-shape', 'altitude 3500-4500, call 9123-4567'], // PII-OK
+    ['hk-phone-shape', 'altitude 9123 4567'], // PII-OK
+    ['hk-phone-shape', 'HKD 3000-5000 from 9123-4567'], // PII-OK
     ['hkid-shape', 'HKID A123456(7)'], // PII-OK
     ['personal-name (title)', 'pick up Mr Chan Tai Man'], // PII-OK
     ['personal-name (title)', 'seat for Dr. Chan'], // PII-OK
+    ['personal-name (title)', 'seat for Mrs Chan'], // PII-OK
+    ['personal-name (title)', 'seat for Ms Chan'], // PII-OK
+    ['personal-name (title)', 'seat for Miss Chan'], // PII-OK
+    ['personal-name (title)', 'seat for Prof. Chan'], // PII-OK
+    ['personal-name (title)', "Don't Miss Your Flight, Miss Chan"], // PII-OK
     ['israeli-mobile-shape', 'Mobile: 054-123-4567'], // PII-OK
     ['israeli-mobile-shape', 'call +972-54-123-4567'], // PII-OK
     ['passport-shape', 'Passport no. K1234567'], // PII-OK
     ['account-number-shape', 'Account no. 12-345-678901'], // PII-OK
+    ['account-number-shape', 'acct 12-345-678901'], // PII-OK
+    ['account-number-shape', 'a/c 12-345-678901'], // PII-OK
     ['document-ref-shape', 'ref INV/2026/00042'], // PII-OK
     ['email (hidden separator)', 'mail chan.taiman [at] example.test'], // PII-OK
     ['email (hidden separator)', 'mail chan (at) example (dot) test'], // PII-OK
@@ -71,6 +87,8 @@ it('blocks each shape', () => {
     ['tailnet-host', 'http://examplebox.tail1a2b.ts.net'], // PII-OK
     ['person-id', 'const TELEGRAM_CHAT_ID = 448120973;'], // PII-OK
     ['person-id', '{"user_id": 448120973}'], // PII-OK
+    ['person-id', 'owner_id = 448120973'], // PII-OK
+    ['person-id', '{"telegramId": "448120973"}'], // PII-OK
   ];
   expect(kinds(blocked.map(([, line]) => line))).toEqual(Object.fromEntries(blocked.map(([kind, line]) => [line, [kind]])));
 });
@@ -83,8 +101,12 @@ it('lets ordinary text through', () => {
     ['two clock times', 'LHR-JFK 2130 2245, back 2300-0610'],
     ['two years', 'Copyright (C) 2025-2026'],
     ['a flight number, then a time', 'UA 5234 1530'],
+    ['the same with an airline code of three letters', 'KLM 5234 1530'],
+    ['the same with the word flight', 'Flight 5234 1530'],
     ['a flight number of three digits, then two times', 'BA 852 2130 2245'],
     ['heights', 'between 3000-5000 ft'],
+    ['other units', '3000-5000 feet, 3000-5000 m, 3000-5000 metres, 3000-5000 km, 3000-5000 mi, 3000-5000 miles, 3000-5000 nm, 3000-5000 kt, 3000-5000 kts, 3000-5000 kg'],
+    ['words before a range', 'altitude 3000-5000, height 3000-5000, ports 3000-5000, HKD 3000-5000, USD 3000-5000, EUR 3000-5000, GBP 3000-5000'],
     ['a row of numbers', '<svg viewBox="0 0 2400 1200">'],
     ['a position', '51.5074 2345.6'],
     ['part of a longer id', '0f8b2c1d-5234-4321-9abc-0123456789ab'],
@@ -93,6 +115,9 @@ it('lets ordinary text through', () => {
     ['a date after a contact word', 'mobile-20261223.html'],
     ['a flight number and its code share', 'AA6942 / BA1530 (AA100)'],
     ['an airport named after a doctor', '"name": "Dr. Babasaheb Ambedkar International Airport"'],
+    ['the same without Airport', '"name": "Dr. Babasaheb Ambedkar International"'],
+    ['the same without International', '"name": "Dr. Babasaheb Ambedkar Airport"'],
+    ['Miss that is no title', "Don't Miss Your, Miss Out, Miss The, Miss This, Miss Any, Miss It"],
     ['airline MS', 'MS 777 to Cairo, 350 ms later'],
     ['a flight that starts with 05', 'flight 052 at 12:34, 053 1234'],
     ['the word passport', 'passport control, gate K12, flight 1234567'],
@@ -208,6 +233,12 @@ describe('the push hook', () => {
     expect(push('origin', 'other').out).toContain(blocked(at));
   });
 
+  it('goes over a commit that deletes a file', () => {
+    rmSync(join(work, 'notes.txt'));
+    commit('remove', { 'more.txt': 'more\n' });
+    expect(push('origin', 'master')).toMatchObject({ status: 0 });
+  });
+
   it('reads a commit that is named with a space', () => {
     const at = commit('add a line', { 'notes.txt': leak });
     expect(push('origin', 'HEAD^{/add a}:refs/heads/new').out).toContain(blocked(at));
@@ -229,6 +260,42 @@ describe('the push hook', () => {
     git('push', '--quiet', '--no-verify', '../remote.git', 'master');
     commit('more', { 'notes.txt': 'more\n' });
     expect(push('../remote.git', 'master')).toMatchObject({ status: 0 });
+  });
+
+  // What this clone last saw of the remote (refs/remotes) stays when a leak is taken off it.
+  it('reads again a commit that left the remote with its branch', () => {
+    git('switch', '--quiet', '-c', 'topic');
+    const at = commit('add', { 'notes.txt': leak });
+    git('push', '--quiet', '--no-verify', 'origin', 'topic');
+    git('-C', '../remote.git', 'branch', '--quiet', '-D', 'topic');
+    git('fetch', '--quiet', 'origin');
+    for (const ref of ['topic', 'topic:other']) expect(push('origin', ref).out).toContain(blocked(at));
+  });
+
+  it('reads again a commit that left the remote when master was set back', () => {
+    const at = commit('add', { 'notes.txt': leak });
+    git('push', '--quiet', '--no-verify', 'origin', 'master');
+    git('-C', '../remote.git', 'update-ref', 'refs/heads/master', 'master^');
+    commit('more', { 'more.txt': 'more\n' });
+    expect(push('origin', 'master').out).toContain(blocked(at));
+  });
+
+  it('asks the place it pushes to, not the one it fetches from', () => {
+    const at = commit('add', { 'notes.txt': leak });
+    git('push', '--quiet', '--no-verify', 'origin', 'master');
+    git('init', '--quiet', '--bare', '../second.git');
+    git('config', 'remote.origin.pushurl', '../second.git');
+    expect(push('origin', 'master').out).toContain(blocked(at));
+  });
+
+  it('refuses the push when the remote does not say what it has', () => {
+    const update = `refs/heads/new ${git('rev-parse', 'HEAD')} refs/heads/new ${'0'.repeat(40)}\n`;
+    for (const at of [['origin', '../gone.git'], []]) {
+      const { status, out } = run('python3', [guard, '--prepush', ...at], work, update);
+      expect(status).toBe(2);
+      expect(out).toContain('this push is refused');
+      expect(out).not.toContain('Traceback');
+    }
   });
 
   it('lets a forced push go over a commit this clone never saw', () => {
@@ -281,7 +348,27 @@ describe('the commit hook', () => {
   });
 
   it('refuses a file it cannot read', () => {
-    expect(tryCommit('shot.png', 'PNG\0\0').out).toContain('shot.png:1: binary file');
+    expect(tryCommit('ticket.pdf', 'PDF\0\0').out).toContain('ticket.pdf:1: binary file');
+    expect(tryCommit('notes.txt', 'hello\0').out).toContain('notes.txt:1: binary file');
+  });
+
+  it('lets a picture or a font through, and says that it did not read it', () => {
+    const names = ['PNG', 'jpg', 'jpeg', 'gif', 'ico', 'webp', 'ttf', 'woff', 'woff2'].map((end) => `icon.${end}`);
+    write(Object.fromEntries(names.map((name) => [name, 'icon\0'])));
+    git('add', '--all');
+    for (const { status, out } of [run('git', ['commit', '-m', 'icons'], work), push('origin', 'master')]) {
+      expect(status, out).toBe(0);
+      for (const name of names) expect(out).toContain(`${name} was not read`);
+    }
+  });
+
+  it('refuses a file it cannot read, also when a picture has the same content', () => {
+    commit('both', { 'a.png': 'same\0', 'b.pdf': 'same\0' });
+    expect(push('origin', 'master').out).toContain('b.pdf:1: binary file');
+  });
+
+  it('reads a file that only has the name of a picture', () => {
+    expect(tryCommit('shot.png', leak).out).toContain('shot.png:1: hk-phone-shape');
   });
 
   it('skips this repo\'s lockfile, and no other file of that name', () => {

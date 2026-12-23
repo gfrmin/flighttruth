@@ -30,7 +30,8 @@ detectable shape) supplements the shapes. It is loaded from
 
 This catches *novel* PII by construction, unlike a denylist of known values.
 
-A file it cannot read as text is a finding too: a picture of a trip is personal data.
+A file it cannot read as text is a finding too. Only a picture or a font goes through,
+with a line that says it was not read: somebody has to look at it.
 
 Output never echoes a matched value (it could end up in a log); it reports
 ``path:line: <kind>`` only, with ``commit:`` in front when it read commits (``git show
@@ -39,10 +40,10 @@ the shapes, not from the denylist — use sparingly, for reviewed false positive
 
 The hooks are the only full gate, so they run at both commit and push. Pre-push reads
 every file that each pushed commit adds or changes, for each commit that no branch of
-the remote has yet; for a merge commit, the files that differ from all its parents (the
-rest came with a parent). So a value that was added and later removed is caught. What
-the remote has is what this clone last saw of it (``refs/remotes``), so an ordinary push
-reads a few files. CI runs the shape checks too (``--shapes-only``: the tracked tree,
+the remote has; for a merge commit, the files that differ from all its parents (the
+rest came with a parent). So a value that was added and later removed is caught. The
+remote is asked what it has (``git ls-remote``); without an answer the push is refused.
+CI runs the shape checks too (``--shapes-only``: the tracked tree,
 and each commit of a pull request), but without the private denylist, and only once the
 content is already pushed. File names and commit messages are read by nothing.
 
@@ -56,13 +57,14 @@ Modes
 Inputs (pick one)
 -----------------
   --staged           scan the staged blobs                          (pre-commit)
-  --prepush REMOTE   read ref updates on stdin, scan what each
-                     commit new to REMOTE brings                    (pre-push)
+  --prepush NAME URL read ref updates on stdin, scan what each
+                     commit new to the remote at URL brings         (pre-push)
   --commits RANGE    scan what each commit of RANGE (A..B) brings   (CI, manual)
   PATH...            scan explicit paths from the working tree      (manual)
   (none)             scan every tracked file in the working tree    (CI, manual)
 
-Exit: 0 clean · 1 PII found · 2 misuse (denylist missing in default mode).
+Exit: 0 clean · 1 PII found · 2 could not check (denylist missing in default mode, or
+no answer from the remote).
 """
 
 from __future__ import annotations
@@ -97,22 +99,36 @@ _IL_MOBILE_RE = re.compile(
 # groups of four. This repo is full of clock times and flight numbers of four digits, so
 # without a +852 or a word like "tel" the rule lets through: two times (2130 2245; that
 # also covers years, 2025-2026), a flight and a time (UA 5234 1530), a number in a longer
-# row or id, a CVE number, and a range with a unit (3000-5000 ft).
+# row or id, a CVE number, and a range with a unit (3000-5000 ft) or right after a word
+# that says what it is (HKD 3000-5000).
 _TIME = r"(?:[01]\d|2[0-3])[0-5]\d"
 _TWO_TIMES = rf"{_TIME}[-\s]{_TIME}\b"
 _YYYYMMDD = r"20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b"
+
+
+def _right_after(*words: str) -> str:
+    return "(?:" + "|".join(rf"(?<=\b{word}\s)" for word in words) + ")"
+
+
+_FLIGHT_AND_TIME = (
+    _right_after("[A-Z0-9]{2}", "[A-Z]{3}", "(?i:flight)") + rf"\d{{4}}\s{_TIME}\b"
+)
+_NAMED_RANGE = (
+    _right_after("(?i:altitude)", "(?i:height)", "(?i:ports)", "HKD", "USD", "EUR", "GBP")
+    + r"\d{4}-\d{4}\b"
+)
 _HK_GROUPS = r"[23569]\d{3}[-\s]?\d{4}(?![A-Za-z0-9])"
 _HK_PHONE_RES = (
     re.compile(rf"\+852[-\s]?{_HK_GROUPS}"),
     re.compile(rf"(?<![A-Za-z0-9])852[-\s]?(?!{_TWO_TIMES}){_HK_GROUPS}"),
     re.compile(
-        rf"(?:(?<![a-z])tel|telephone|phone|fax|mobile|cell){_LABEL_GAP}"
+        rf"(?:(?<![a-z])tel|phone|fax|mob|mobile|cell){_LABEL_GAP}"
         rf"(?<![A-Za-z0-9])(?!{_YYYYMMDD}){_HK_GROUPS}",
         re.I,
     ),
     re.compile(
         rf"(?<![A-Za-z0-9])(?<!\d[-\s.])(?<!CVE-)(?!{_TWO_TIMES})"
-        rf"(?!(?<=\b[A-Z0-9]{{2}}\s)\d{{4}}\s{_TIME}\b)"
+        rf"(?!{_FLIGHT_AND_TIME})(?!{_NAMED_RANGE})"
         r"[23569]\d{3}[-\s]\d{4}(?![A-Za-z0-9])(?![-\s.]\d)"
         r"(?!\s?(?:ft|feet|m|metres|km|mi|miles|nm|kt|kts|kg)\b)"
     ),
@@ -120,9 +136,11 @@ _HK_PHONE_RES = (
 # Hong Kong identity number: one or two letters, six digits, a check character in brackets.
 _HKID_RE = re.compile(r"\b[A-Z]{1,2}\d{6}\(\s*[0-9A]\s*\)")
 # A title, then a word with a capital. Not an airport named after a doctor: those stand in
-# data/ and in captured pages, where no marker fits. A bare name has no shape.
+# data/ and in captured pages, where no marker fits. Nor "Don't Miss Your Flight". A bare
+# name has no shape.
 _TITLED_NAME_RE = re.compile(
-    r"\b(?:Mr|Mrs|Ms|Miss|Prof|Dr(?!\.?(?:\s+[A-ZÀ-Þ][\w'’.-]*)+\s+(?:Airport|International)\b))"
+    r"\b(?:Mr|Mrs|Ms|Miss(?!\s+(?:Your|Out|The|This|Any|It)\b)|Prof"
+    r"|Dr(?!\.?(?:\s+[A-ZÀ-Þ][\w'’.-]*)+\s+(?:Airport|International)\b))"
     r"\.?\s+[A-ZÀ-Þ]"
 )
 # Three groups of digits after the word account. "a/c" is an aircraft here too, so two
@@ -202,6 +220,12 @@ def _path_allowed(p: str, allow: tuple[str, ...]) -> bool:
 # The files the guard does not read, each by its full path: a name alone would let through
 # any file of that name, anywhere. A lockfile is hashes, versions and URLs.
 _SKIP_PATHS = frozenset({"package-lock.json"})
+
+# A file with a NUL byte in it is let through unread when its name ends like this: a person
+# sees what is in it. Not .pdf, .zip or a database: those hold text that looking can miss.
+_PICTURE_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".ttf", ".woff", ".woff2",
+)
 
 
 def il_id_valid(s: str) -> bool:
@@ -383,8 +407,8 @@ def gather_staged() -> list[tuple[str, bytes]]:
     ]
 
 
-def _introduced_blobs(revs: list[str]) -> dict[str, str]:
-    """``{blob id: "commit:path"}`` for every file that a commit of ``git rev-list REVS``
+def _introduced_blobs(revs: list[str]) -> list[tuple[str, str]]:
+    """``("commit:path", blob id)`` for every file that a commit of ``git rev-list REVS``
     adds or changes, oldest commit first. Per commit, not the net change, so a value that
     was added and later removed is still read. ``-c`` lists for a merge commit the files
     that differ from all its parents; ``--root`` lists the files of a first commit."""
@@ -394,7 +418,7 @@ def _introduced_blobs(revs: list[str]) -> dict[str, str]:
          "--no-abbrev", "-z"],
         stdin=commits,
     )))
-    blobs: dict[str, str] = {}
+    blobs: list[tuple[str, str]] = []
     commit = ""
     for field in fields:
         if not field.startswith(":"):
@@ -406,7 +430,7 @@ def _introduced_blobs(revs: list[str]) -> dict[str, str]:
         mode, blob = meta[parents], meta[2 * parents + 1]
         # 000000 is a deleted file, 160000 the commit id of a submodule.
         if mode not in ("000000", "160000") and path not in _SKIP_PATHS:
-            blobs.setdefault(blob, f"{commit[:10]}:{path}")
+            blobs.append((f"{commit[:10]}:{path}", blob))
     return blobs
 
 
@@ -425,7 +449,8 @@ def _read_blobs(ids: list[str]) -> list[bytes]:
 
 def gather_commits(revs: list[str]) -> list[tuple[str, bytes]]:
     blobs = _introduced_blobs(revs)
-    return list(zip(blobs.values(), _read_blobs(list(blobs)), strict=True))
+    contents = _read_blobs([blob for _, blob in blobs])
+    return [(name, content) for (name, _), content in zip(blobs, contents, strict=True)]
 
 
 def _rev_exists(sha: str) -> bool:
@@ -437,20 +462,30 @@ def _rev_exists(sha: str) -> bool:
     )
 
 
-def gather_prepush(stdin: str, remote: str) -> list[tuple[str, bytes]]:
-    """Read every commit being published that ``remote`` does not have yet. ``remote`` is
-    git's name for it, or its URL when it has no name: then nothing is known of what it
-    has but the refs being pushed to, and the rest of the history is read."""
+def _branch_ends(url: str) -> list[str]:
+    """The last commit of each branch that the remote at ``url`` has now."""
+    asked = subprocess.run(["git", "ls-remote", "--heads", "--", url], stdout=subprocess.PIPE)
+    if asked.returncode != 0:
+        sys.stderr.write(
+            "pii_check: the remote did not say which commits it has (git ls-remote "
+            "failed), so this push is refused. Try again.\n"
+        )
+        raise SystemExit(2)
+    return [line.split("\t")[0] for line in asked.stdout.decode().splitlines()]
+
+
+def gather_prepush(stdin: str, url: str) -> list[tuple[str, bytes]]:
+    """Read every commit being published that no branch of the remote has. The remote is
+    asked, at the address being pushed to. What this clone last saw of it (``refs/remotes``)
+    is not enough: that stays when a leak was taken off the remote, by deleting its branch or
+    setting it back, and the next push would publish the leak again, unread."""
     # From the right: git gives the local ref as it was typed, which may have spaces.
-    updates = [line.rsplit(" ", 3) for line in stdin.splitlines()]
-    # An id of zeros means "no such ref": a deletion here, a new branch there.
-    pushed = [local for _, local, _, _ in updates if local.strip("0")]
-    there = [old for _, _, _, old in updates if old.strip("0") and _rev_exists(old)]
+    ids = [line.rsplit(" ", 3)[1] for line in stdin.splitlines()]
+    pushed = [i for i in ids if i.strip("0")]  # zeros: a branch is being deleted
     if not pushed:
         return []
-    return gather_commits(
-        [*pushed, "--not", *there, *([f"--remotes={remote}"] if remote else [])]
-    )
+    # An end that this clone never saw is left out, so more is read, not less.
+    return gather_commits([*pushed, "--not", *filter(_rev_exists, _branch_ends(url))])
 
 
 def gather_paths(paths: list[str]) -> list[tuple[str, bytes]]:
@@ -482,7 +517,7 @@ def main(argv: list[str]) -> int:
     if "--staged" in args:
         files = gather_staged()
     elif "--prepush" in args:
-        files = gather_prepush(sys.stdin.read(), paths[0] if paths else "")
+        files = gather_prepush(sys.stdin.read(), paths[-1] if paths else "")
     elif "--commits" in args:
         files = gather_commits(paths)
     elif paths:
@@ -515,6 +550,9 @@ def main(argv: list[str]) -> int:
 
     findings: list[Finding] = []
     for path, raw in files:
+        if b"\x00" in raw and path.lower().endswith(_PICTURE_SUFFIXES):
+            sys.stderr.write(f"pii_check: {path} was not read. Look at it yourself.\n")
+            continue
         if b"\x00" in raw:
             findings.append(Finding(path, 1, "binary file (the guard cannot read it)"))
             continue
@@ -535,8 +573,9 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"  {f.path}:{f.lineno}: {f.kind}\n")
         sys.stderr.write(
             "Fix the data (use synthetic, checksum-invalid values), or mark the "
-            "line with  # PII-OK  if it is a reviewed false positive. Where a commit "
-            "is named, rewrite that commit: a later one does not take it out.\n"
+            "line with  # PII-OK  if it is a reviewed false positive (for a binary file "
+            "see .githooks/README.md). Where a commit is named, rewrite that commit: a "
+            "later one does not take it out.\n"
         )
         return 1
     return 0
