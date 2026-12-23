@@ -2,7 +2,7 @@
 #
 # The guard's denylist half needs a private file that never leaves a maintainer's machine, so it
 # only runs in the local hooks. The shape half needs nothing and runs here, catching an email
-# address, a home path or a tailnet address in any push or fork PR, even one that skipped hooks.
+# address, a home path or a phone number in any push or fork PR, even one that skipped hooks.
 name: CI
 
 on:
@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # all of the small history, so the guard can read each commit
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -25,3 +27,7 @@ jobs:
       - run: npm test
       - name: PII guard (shapes)
         run: python3 .githooks/pii_check.py --shapes-only
+      # HEAD is the pull request merged into master, so HEAD^1 is master.
+      - name: PII guard (shapes), each commit of the pull request
+        if: github.event_name == 'pull_request'
+        run: python3 .githooks/pii_check.py --shapes-only --commits HEAD^1..HEAD

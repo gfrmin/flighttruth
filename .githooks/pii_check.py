@@ -9,10 +9,15 @@ personal data is rejected:
     `.githooks/pii-allow.txt`);
   * a 9-digit run that *passes* the Israeli-ID checksum (synthetic test IDs are
     chosen to fail it, e.g. ``123456789``, so they pass the guard untouched);
-  * a passport shape (two letters then seven digits) or an Israeli mobile.
-  * a tailnet address (the CGNAT range 100.64/10) -- fleet topology rather
-    than personal data, but public-repo hygiene all the same, and a shape rather
-    than a list so it catches addresses not yet allocated.
+  * a passport shape (two letters then seven digits; one letter after the word
+    passport), a Hong Kong identity number, an Israeli mobile or a Hong Kong phone;
+  * a name after a title (Mr, Mrs, Ms, Miss, Dr, Prof);
+  * an account number after the word account, a ``PREFIX/YEAR/SERIAL`` document
+    reference, a number given to a user, owner or chat id;
+  * an email with its ``@`` written as a word in brackets;
+  * a tailnet address (the CGNAT range 100.64/10) or host name -- fleet topology
+    rather than personal data, but public-repo hygiene all the same, and a shape
+    rather than a list so it catches addresses not yet allocated;
   * a filesystem path under a non-placeholder root (tracked text must use
     ``/data``, ``/tmp``, ``~/.config`` … — see ``.githooks/pii-path-allow.txt``);
     real machine prefixes (``$HOME`` / the ``$LIFE_AGENT_KB`` mount) are derived
@@ -25,17 +30,21 @@ detectable shape) supplements the shapes. It is loaded from
 
 This catches *novel* PII by construction, unlike a denylist of known values.
 
-Output never echoes a matched value (it could end up in a log); it reports
-``path:line: <kind>`` only. A line containing the marker ``PII-OK`` is exempt —
-use sparingly, for deliberate, reviewed false positives.
+A file it cannot read as text is a finding too: a picture of a trip is personal data.
 
-The hooks are the only full gate, so they run at both commit and push. When the
-branch is already on the remote, pre-push scans every file that each pushed commit
-adds or changes, not just the net diff, except what a merge commit alone changes.
-For a new branch or a forced push it scans only the files at the tip, so there the
-commit hook is what catches a value that was added and later removed. CI runs the
-shape checks too (``--shapes-only``, over the tracked tree), but without the private
-denylist, and only once the content is already pushed.
+Output never echoes a matched value (it could end up in a log); it reports
+``path:line: <kind>`` only, with ``commit:`` in front when it read commits (``git show
+commit:path`` prints that file). A line containing the marker ``PII-OK`` is exempt from
+the shapes, not from the denylist — use sparingly, for reviewed false positives.
+
+The hooks are the only full gate, so they run at both commit and push. Pre-push reads
+every file that each pushed commit adds or changes, for each commit that no branch of
+the remote has yet; for a merge commit, the files that differ from all its parents (the
+rest came with a parent). So a value that was added and later removed is caught. What
+the remote has is what this clone last saw of it (``refs/remotes``), so an ordinary push
+reads a few files. CI runs the shape checks too (``--shapes-only``: the tracked tree,
+and each commit of a pull request), but without the private denylist, and only once the
+content is already pushed. File names and commit messages are read by nothing.
 
 Modes
 -----
@@ -46,10 +55,12 @@ Modes
 
 Inputs (pick one)
 -----------------
-  --staged       scan the staged blobs                              (pre-commit)
-  --prepush      read ref updates on stdin, scan the pushed blobs   (pre-push)
-  PATH...        scan explicit paths from the working tree          (manual)
-  (none)         scan every tracked file in the working tree        (manual)
+  --staged           scan the staged blobs                          (pre-commit)
+  --prepush REMOTE   read ref updates on stdin, scan what each
+                     commit new to REMOTE brings                    (pre-push)
+  --commits RANGE    scan what each commit of RANGE (A..B) brings   (CI, manual)
+  PATH...            scan explicit paths from the working tree      (manual)
+  (none)             scan every tracked file in the working tree    (CI, manual)
 
 Exit: 0 clean · 1 PII found · 2 misuse (denylist missing in default mode).
 """
@@ -74,7 +85,67 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\
 # look-around rather than a digit-only one.
 _NINE_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])\d{9}(?![A-Za-z0-9])")
 _PASSPORT_RE = re.compile(r"\b[A-Z]{2}\d{7}\b")
-_IL_MOBILE_RE = re.compile(r"(?<![A-Za-z0-9])05\d[-\s]?\d{7}(?![A-Za-z0-9])")
+# After the word passport one letter is enough. Without the word it is not: [A-Z]\d{7}
+# is a common piece of an id. _LABEL_GAP is what stands between such a word and its value.
+_LABEL_GAP = r"(?:\s*(?:no|num|number|nr|ref|#)\.?)?[^A-Za-z0-9]{0,6}"
+_PASSPORT_ONE_LETTER_RE = re.compile(rf"passport{_LABEL_GAP}\b[A-Z]\d{{7}}\b", re.I)
+# 05x-1234567, 05x-123-4567, and the same number after +972.
+_IL_MOBILE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])05|\+972[-\s]?5)\d[-\s]?\d{3}[-\s]?\d{4}(?![A-Za-z0-9])"
+)
+# Hong Kong phones: eight digits that start with 2, 3, 5, 6 or 9, mostly written as two
+# groups of four. This repo is full of clock times and flight numbers of four digits, so
+# without a +852 or a word like "tel" the rule lets through: two times (2130 2245; that
+# also covers years, 2025-2026), a flight and a time (UA 5234 1530), a number in a longer
+# row or id, a CVE number, and a range with a unit (3000-5000 ft).
+_TIME = r"(?:[01]\d|2[0-3])[0-5]\d"
+_TWO_TIMES = rf"{_TIME}[-\s]{_TIME}\b"
+_YYYYMMDD = r"20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b"
+_HK_GROUPS = r"[23569]\d{3}[-\s]?\d{4}(?![A-Za-z0-9])"
+_HK_PHONE_RES = (
+    re.compile(rf"\+852[-\s]?{_HK_GROUPS}"),
+    re.compile(rf"(?<![A-Za-z0-9])852[-\s]?(?!{_TWO_TIMES}){_HK_GROUPS}"),
+    re.compile(
+        rf"(?:(?<![a-z])tel|telephone|phone|fax|mobile|cell){_LABEL_GAP}"
+        rf"(?<![A-Za-z0-9])(?!{_YYYYMMDD}){_HK_GROUPS}",
+        re.I,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9])(?<!\d[-\s.])(?<!CVE-)(?!{_TWO_TIMES})"
+        rf"(?!(?<=\b[A-Z0-9]{{2}}\s)\d{{4}}\s{_TIME}\b)"
+        r"[23569]\d{3}[-\s]\d{4}(?![A-Za-z0-9])(?![-\s.]\d)"
+        r"(?!\s?(?:ft|feet|m|metres|km|mi|miles|nm|kt|kts|kg)\b)"
+    ),
+)
+# Hong Kong identity number: one or two letters, six digits, a check character in brackets.
+_HKID_RE = re.compile(r"\b[A-Z]{1,2}\d{6}\(\s*[0-9A]\s*\)")
+# A title, then a word with a capital. Not an airport named after a doctor: those stand in
+# data/ and in captured pages, where no marker fits. A bare name has no shape.
+_TITLED_NAME_RE = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Miss|Prof|Dr(?!\.?(?:\s+[A-ZÀ-Þ][\w'’.-]*)+\s+(?:Airport|International)\b))"
+    r"\.?\s+[A-ZÀ-Þ]"
+)
+# Three groups of digits after the word account. "a/c" is an aircraft here too, so two
+# clock times at the end are let through.
+_ACCOUNT_RE = re.compile(
+    rf"(?:account|acct\.?|a/c){_LABEL_GAP}(?<![A-Za-z0-9])"
+    rf"\d{{1,4}}[-\s](?!{_TWO_TIMES})\d{{2,6}}[-\s]\d{{4,8}}(?![A-Za-z0-9])",
+    re.I,
+)
+# INV/2026/00042  PII-OK. A date (LHR/2026/12/23) has only two digits after the year.
+_DOC_REF_RE = re.compile(r"\b[A-Z]{2,6}/(?:19|20)\d{2}/\d{3,8}\b")
+# name [at] example [dot] com  PII-OK. Only with brackets: a bare "at" is an ordinary word.
+# `if (at)` is code: `at` is a common name for a time here.
+_HIDDEN_EMAIL_RE = re.compile(
+    r"\b(?!(?:if|while)\b)[A-Za-z0-9._%+-]{1,64}\s*(?:\[\s*at\s*\]|\(\s*at\s*\))\s*"
+    r"(?:[A-Za-z0-9-]+\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\.)\s*)+[A-Za-z]{2,}\b",
+    re.I,
+)
+# chat_id = 1234567, "userId": "1234567"  PII-OK. Not accountId: in a captured page that is
+# the site's own account with a tracking service.
+_PERSON_ID_RE = re.compile(
+    r"(?:user|owner|chat|telegram)_?id[\"']?\s*[:=]\s*[\"']?\d{7,}", re.I
+)
 # A tailnet address: the CGNAT range 100.64/10 (RFC 6598) that Tailscale hands
 # out. This is *fleet* identity rather than personal data, but it belongs to the
 # same gate for the same reason -- this repo is public, it is one app of a private
@@ -87,15 +158,15 @@ _IL_MOBILE_RE = re.compile(r"(?<![A-Za-z0-9])05\d[-\s]?\d{7}(?![A-Za-z0-9])")
 # A SHAPE, not a list: the whole range is describable in public without any of
 # our addresses being written down here, so this catches an address nobody has
 # thought of yet -- the same property that makes the ID and email rules work.
-# Fleet *hostnames* have no shape, so they stay the private denylist's job
-# ($LIFE_AGENT_KB/pii-patterns.txt), which is where the module docstring already
-# sends "things with no detectable shape".
+# A tailnet host name in full (name.tail1a2b.ts.net  PII-OK) has a shape too; a bare one
+# has none, so it stays the private denylist's job.
 #
 # 100.64-127.x.x. The look-around keeps it from firing inside a longer dotted
 # run (a version string, a 4-octet mask in a larger token).
 _TAILNET_IP_RE = re.compile(
     r"(?<![\w.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\w.])"
 )
+_TAILNET_HOST_RE = re.compile(r"\b[a-z0-9-]{1,63}\.tail[0-9a-f]{4,}\.ts\.net\b", re.I)
 # A filesystem-path literal worth checking. Home-relative (tilde-rooted, >=1 path
 # segment — inherently personal) OR absolute (slash-rooted, >=2 path segments). The
 # 2-segment floor for absolute paths skips the noise of single-name HTTP routes,
@@ -108,29 +179,29 @@ _PATH_RE = re.compile(
     r"|/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)"
 )
 
+# The shapes that need no more than a match: (what a finding says, the patterns).
+_LINE_SHAPES = (
+    ("passport-shape", (_PASSPORT_RE, _PASSPORT_ONE_LETTER_RE)),
+    ("israeli-mobile-shape", (_IL_MOBILE_RE,)),
+    ("hk-phone-shape", _HK_PHONE_RES),
+    ("hkid-shape", (_HKID_RE,)),
+    ("personal-name (title)", (_TITLED_NAME_RE,)),
+    ("account-number-shape", (_ACCOUNT_RE,)),
+    ("document-ref-shape", (_DOC_REF_RE,)),
+    ("email (hidden separator)", (_HIDDEN_EMAIL_RE,)),
+    ("person-id", (_PERSON_ID_RE,)),
+    ("tailnet-address (CGNAT 100.64/10)", (_TAILNET_IP_RE,)),
+    ("tailnet-host", (_TAILNET_HOST_RE,)),
+)
+
 
 def _path_allowed(p: str, allow: tuple[str, ...]) -> bool:
     return any(p == a or p.startswith(a.rstrip("/") + "/") for a in allow)
 
-# Machine-generated dependency lockfiles: hashes/sizes/URLs only, no prose and
-# no possible personal data. Scanning them is pure false-positive noise.
-_SKIP_BASENAMES = frozenset(
-    {
-        "uv.lock",
-        "poetry.lock",
-        "Cargo.lock",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lockb",
-        "Pipfile.lock",
-        "composer.lock",
-    }
-)
 
-
-def _skip(name: str) -> bool:
-    return os.path.basename(name) in _SKIP_BASENAMES
+# The files the guard does not read, each by its full path: a name alone would let through
+# any file of that name, anywhere. A lockfile is hashes, versions and URLs.
+_SKIP_PATHS = frozenset({"package-lock.json"})
 
 
 def il_id_valid(s: str) -> bool:
@@ -172,6 +243,10 @@ def scan_text(
     """Return every PII shape / denylist hit in ``text``. Pure; no IO."""
     out: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
+        # Before the marker: that is for a made-up value with a real shape, and a made-up
+        # value has no real name in it.
+        if any(pat.search(line) for pat in denylist):
+            out.append(Finding(path, lineno, "private-denylist"))
         if MARKER in line:
             continue
         for m in _EMAIL_RE.finditer(line):
@@ -180,16 +255,9 @@ def scan_text(
         for m in _NINE_DIGITS_RE.finditer(line):
             if il_id_valid(m.group(0)):
                 out.append(Finding(path, lineno, "israeli-id (checksum-valid)"))
-        if _PASSPORT_RE.search(line):
-            out.append(Finding(path, lineno, "passport-shape"))
-        if _IL_MOBILE_RE.search(line):
-            out.append(Finding(path, lineno, "israeli-mobile-shape"))
-        if _TAILNET_IP_RE.search(line):
-            out.append(Finding(path, lineno, "tailnet-address (CGNAT 100.64/10)"))
-        for pat in denylist:
-            if pat.search(line):
-                out.append(Finding(path, lineno, "private-denylist"))
-                break
+        for kind, shapes in _LINE_SHAPES:
+            if any(shape.search(line) for shape in shapes):
+                out.append(Finding(path, lineno, kind))
         for m in _PATH_RE.finditer(line):
             p = m.group(0)
             if any(p == fp or p.startswith(fp.rstrip("/") + "/") for fp in forbidden_prefixes):
@@ -291,48 +359,73 @@ def load_forbidden_prefixes() -> tuple[str, ...]:
     ))
 
 
-# --- git plumbing: produce (path, text) pairs to scan ---------------------
+# --- git plumbing: produce (path, content) pairs to scan ------------------
 
 
-def _git(args: list[str]) -> str:
+def _git(args: list[str], stdin: bytes | None = None) -> bytes:
     return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True
+        ["git", *args], input=stdin, capture_output=True, check=True
     ).stdout
 
 
-def _blob(ref: str, path: str) -> str | None:
-    """Decode a blob; return None for binary (NUL-containing) content."""
-    raw = subprocess.run(
-        ["git", "show", f"{ref}:{path}"], capture_output=True, check=False
-    ).stdout
-    if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
+def _names(raw: bytes) -> list[str]:
+    """The fields of git's ``-z`` output."""
+    return [os.fsdecode(name) for name in raw.split(b"\0") if name]
 
 
-def _read_disk(path: str) -> str | None:
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-    except (OSError, IsADirectoryError):
-        return None
-    if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
+def gather_staged() -> list[tuple[str, bytes]]:
+    names = _git(["diff", "--cached", "--name-only", "--diff-filter=ACMR",
+                  "--ignore-submodules", "-z"])
+    return [
+        (name, _git(["show", f":{name}"]))  # the staged index blob
+        for name in _names(names)
+        if name not in _SKIP_PATHS
+    ]
 
 
-def gather_staged() -> list[tuple[str, str]]:
-    names = _git(
-        ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]
-    ).split("\0")
-    out = []
-    for name in filter(None, names):
-        if _skip(name):
+def _introduced_blobs(revs: list[str]) -> dict[str, str]:
+    """``{blob id: "commit:path"}`` for every file that a commit of ``git rev-list REVS``
+    adds or changes, oldest commit first. Per commit, not the net change, so a value that
+    was added and later removed is still read. ``-c`` lists for a merge commit the files
+    that differ from all its parents; ``--root`` lists the files of a first commit."""
+    commits = _git(["rev-list", "--reverse", *revs, "--"])
+    fields = iter(_names(_git(
+        ["diff-tree", "--stdin", "--root", "-r", "-c", "--raw", "--no-renames",
+         "--no-abbrev", "-z"],
+        stdin=commits,
+    )))
+    blobs: dict[str, str] = {}
+    commit = ""
+    for field in fields:
+        if not field.startswith(":"):
+            commit = field
             continue
-        text = _blob("", name)  # 'git show :name' = the staged index blob
-        if text is not None:
-            out.append((name, text))
+        # One colon, one mode and one blob id for each parent, then those of the result.
+        parents = len(field) - len(field.lstrip(":"))
+        meta, path = field.lstrip(":").split(), next(fields)
+        mode, blob = meta[parents], meta[2 * parents + 1]
+        # 000000 is a deleted file, 160000 the commit id of a submodule.
+        if mode not in ("000000", "160000") and path not in _SKIP_PATHS:
+            blobs.setdefault(blob, f"{commit[:10]}:{path}")
+    return blobs
+
+
+def _read_blobs(ids: list[str]) -> list[bytes]:
+    """The content of each blob, all from one git process, so a long range stays quick."""
+    raw = _git(["cat-file", "--batch"], stdin="".join(f"{i}\n" for i in ids).encode())
+    out: list[bytes] = []
+    pos = 0
+    for _ in ids:  # "<id> blob <size>\n<content>\n"
+        start = raw.index(b"\n", pos) + 1
+        _id, _type, size = raw[pos:start].split()
+        pos = start + int(size) + 1
+        out.append(raw[start : pos - 1])
     return out
+
+
+def gather_commits(revs: list[str]) -> list[tuple[str, bytes]]:
+    blobs = _introduced_blobs(revs)
+    return list(zip(blobs.values(), _read_blobs(list(blobs)), strict=True))
 
 
 def _rev_exists(sha: str) -> bool:
@@ -344,111 +437,33 @@ def _rev_exists(sha: str) -> bool:
     )
 
 
-def _is_ancestor(a: str, b: str) -> bool:
-    return (
-        subprocess.run(
-            ["git", "merge-base", "--is-ancestor", a, b], capture_output=True
-        ).returncode
-        == 0
+def gather_prepush(stdin: str, remote: str) -> list[tuple[str, bytes]]:
+    """Read every commit being published that ``remote`` does not have yet. ``remote`` is
+    git's name for it, or its URL when it has no name: then nothing is known of what it
+    has but the refs being pushed to, and the rest of the history is read."""
+    # From the right: git gives the local ref as it was typed, which may have spaces.
+    updates = [line.rsplit(" ", 3) for line in stdin.splitlines()]
+    # An id of zeros means "no such ref": a deletion here, a new branch there.
+    pushed = [local for _, local, _, _ in updates if local.strip("0")]
+    there = [old for _, _, _, old in updates if old.strip("0") and _rev_exists(old)]
+    if not pushed:
+        return []
+    return gather_commits(
+        [*pushed, "--not", *there, *([f"--remotes={remote}"] if remote else [])]
     )
 
 
-def _cat_blob(sha: str) -> str | None:
-    raw = subprocess.run(
-        ["git", "cat-file", "-p", sha], capture_output=True, check=False
-    ).stdout
-    if b"\x00" in raw:
-        return None
-    return raw.decode("utf-8", errors="replace")
-
-
-def _introduced_blobs(rsha: str, lsha: str) -> list[tuple[str, str]]:
-    """(blob_sha, path) for every file added/modified by each commit in the
-    pushed range (for a merge commit git lists none). Scanning per-commit (not the
-    net diff) means PII committed and then removed *within the same push* is still
-    caught."""
-    pairs: list[tuple[str, str]] = []
-    for commit in _git(["rev-list", f"{rsha}..{lsha}"]).split():
-        raw = _git(["diff-tree", "--no-commit-id", "--no-renames", "-r", commit])
-        for line in raw.splitlines():
-            if not line.startswith(":"):
-                continue
-            meta, _, path = line.partition("\t")
-            fields = meta.split()
-            if len(fields) < 4 or fields[3].startswith("0000000"):
-                continue  # malformed or a deletion (no post-image to scan)
-            pairs.append((fields[3], path))
-    return pairs
-
-
-def _tip_blobs(lsha: str) -> list[tuple[str, str]]:
-    """(blob_sha, path) for every blob in lsha's tree — the full published
-    snapshot. Used when there is no remote baseline (a new branch, or a
-    force-push after a history rewrite): scan the curated current state rather
-    than pre-convention historical blobs. History-level real-PII cleanliness for
-    a rewrite is assured separately (the rewrite itself + a full-history grep of
-    the private patterns), not by re-validating old synthetic fixtures here."""
-    pairs: list[tuple[str, str]] = []
-    for entry in _git(["ls-tree", "-r", lsha]).splitlines():
-        meta, _, path = entry.partition("\t")
-        fields = meta.split()
-        if len(fields) >= 3 and fields[1] == "blob":
-            pairs.append((fields[2], path))
-    return pairs
-
-
-def gather_prepush(stdin: str) -> list[tuple[str, str]]:
-    """Scan the content being published. With a known remote baseline, scan
-    every blob introduced by every commit in the range (so PII added then
-    removed within the same push is still caught); otherwise (new branch or
-    post-rewrite force-push) scan the curated tip snapshot. Deduplicated by blob
-    id. CI only ever sees the tree at the end of the push."""
-    out: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for line in stdin.splitlines():
-        parts = line.split()
-        if len(parts) != 4:
-            continue
-        _lref, lsha, _rref, rsha = parts
-        if lsha.startswith("0000000000"):
-            continue  # branch deletion
-        # Incremental scan only for a true fast-forward (remote tip is an
-        # ancestor). New branch, missing baseline, or a divergent force-push
-        # (history rewrite) → scan the curated tip snapshot instead.
-        if (
-            rsha.startswith("0000000000")
-            or not _rev_exists(rsha)
-            or not _is_ancestor(rsha, lsha)
-        ):
-            pairs = _tip_blobs(lsha)
-        else:
-            pairs = _introduced_blobs(rsha, lsha)
-        for blobsha, path in pairs:
-            if blobsha in seen:
-                continue
-            seen.add(blobsha)
-            if _skip(path):
-                continue
-            text = _cat_blob(blobsha)
-            if text is not None:
-                out.append((path, text))
-    return out
-
-
-def gather_paths(paths: list[str]) -> list[tuple[str, str]]:
+def gather_paths(paths: list[str]) -> list[tuple[str, bytes]]:
     out = []
-    for p in paths:
-        if _skip(p):
-            continue
-        text = _read_disk(p)
-        if text is not None:
-            out.append((p, text))
+    for path in paths:
+        if path not in _SKIP_PATHS and os.path.isfile(path):
+            with open(path, "rb") as fh:
+                out.append((path, fh.read()))
     return out
 
 
-def gather_tracked() -> list[tuple[str, str]]:
-    names = _git(["ls-files", "-z"]).split("\0")
-    return gather_paths([n for n in names if n])
+def gather_tracked() -> list[tuple[str, bytes]]:
+    return gather_paths(_names(_git(["ls-files", "-z"])))
 
 
 # --- entry point ----------------------------------------------------------
@@ -459,7 +474,7 @@ def main(argv: list[str]) -> int:
     paths = [a for a in argv if not a.startswith("--")]
     shapes_only = "--shapes-only" in args
 
-    repo_root = _git(["rev-parse", "--show-toplevel"]).strip()
+    repo_root = os.fsdecode(_git(["rev-parse", "--show-toplevel"])).strip()
     allowed_domains = load_allowed_domains(repo_root)
     path_allow = load_path_allow(repo_root)
     forbidden = load_forbidden_prefixes()
@@ -467,7 +482,9 @@ def main(argv: list[str]) -> int:
     if "--staged" in args:
         files = gather_staged()
     elif "--prepush" in args:
-        files = gather_prepush(sys.stdin.read())
+        files = gather_prepush(sys.stdin.read(), paths[0] if paths else "")
+    elif "--commits" in args:
+        files = gather_commits(paths)
     elif paths:
         files = gather_paths(paths)
     else:
@@ -497,11 +514,14 @@ def main(argv: list[str]) -> int:
         denylist = loaded
 
     findings: list[Finding] = []
-    for path, text in files:
+    for path, raw in files:
+        if b"\x00" in raw:
+            findings.append(Finding(path, 1, "binary file (the guard cannot read it)"))
+            continue
         findings.extend(
             scan_text(
                 path,
-                text,
+                raw.decode("utf-8", errors="replace"),
                 denylist=denylist,
                 allowed_domains=allowed_domains,
                 path_allow=path_allow,
@@ -515,7 +535,8 @@ def main(argv: list[str]) -> int:
             sys.stderr.write(f"  {f.path}:{f.lineno}: {f.kind}\n")
         sys.stderr.write(
             "Fix the data (use synthetic, checksum-invalid values), or mark the "
-            "line with  # PII-OK  if it is a reviewed false positive.\n"
+            "line with  # PII-OK  if it is a reviewed false positive. Where a commit "
+            "is named, rewrite that commit: a later one does not take it out.\n"
         )
         return 1
     return 0
