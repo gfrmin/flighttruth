@@ -1,5 +1,5 @@
-import * as cheerio from 'cheerio';
 import type { FlightQuery, SourceFetcher, SourceResult } from '../types.js';
+import { findAll, parsePage } from '../html.js';
 import { scrapeHtml } from '../scrape.js';
 
 // Flightradar24's flight page (/data/flights/<ident>) is an Inertia.js app: the server embeds
@@ -24,7 +24,7 @@ interface Fr24Flight {
 
 /** The flight list from the page's Inertia payload, or null when the page has none (a block page). */
 export function parseFlightradar24History(html: string): Fr24Flight[] | null {
-  const raw = cheerio.load(html)('#app').attr('data-page');
+  const raw = findAll(parsePage(html), '#app')[0]?.attribs['data-page'];
   if (!raw) return null;
   try {
     const flights = JSON.parse(raw)?.props?.flights;
