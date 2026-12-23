@@ -29,16 +29,20 @@ Output never echoes a matched value (it could end up in a log); it reports
 ``path:line: <kind>`` only. A line containing the marker ``PII-OK`` is exempt —
 use sparingly, for deliberate, reviewed false positives.
 
-This is the *whole* gate — there is no server-side CI backstop (solo repo) — so
-the hooks run at both commit and push, and pre-push scans every blob in every
-pushed commit, not just the net diff.
+The hooks are the only full gate, so they run at both commit and push. When the
+branch is already on the remote, pre-push scans every file that each pushed commit
+adds or changes, not just the net diff, except what a merge commit alone changes.
+For a new branch or a forced push it scans only the files at the tip, so there the
+commit hook is what catches a value that was added and later removed. CI runs the
+shape checks too (``--shapes-only``, over the tracked tree), but without the private
+denylist, and only once the content is already pushed.
 
 Modes
 -----
   (default)      shapes + email allowlist + private denylist.  Fail-closed:
                  if the denylist file is missing, refuse to scan (exit 2).
-  --shapes-only  shapes + email allowlist only; no private file needed. For an
-                 ad-hoc scan when ``$LIFE_AGENT_KB`` is unavailable.
+  --shapes-only  shapes + email allowlist only; no private file needed. What CI
+                 runs, and for a scan by hand where there is no denylist.
 
 Inputs (pick one)
 -----------------
@@ -360,8 +364,9 @@ def _cat_blob(sha: str) -> str | None:
 
 def _introduced_blobs(rsha: str, lsha: str) -> list[tuple[str, str]]:
     """(blob_sha, path) for every file added/modified by each commit in the
-    pushed range. Scanning per-commit (not the net diff) means PII committed and
-    then removed *within the same push* is still caught."""
+    pushed range (for a merge commit git lists none). Scanning per-commit (not the
+    net diff) means PII committed and then removed *within the same push* is still
+    caught."""
     pairs: list[tuple[str, str]] = []
     for commit in _git(["rev-list", f"{rsha}..{lsha}"]).split():
         raw = _git(["diff-tree", "--no-commit-id", "--no-renames", "-r", commit])
@@ -397,8 +402,7 @@ def gather_prepush(stdin: str) -> list[tuple[str, str]]:
     every blob introduced by every commit in the range (so PII added then
     removed within the same push is still caught); otherwise (new branch or
     post-rewrite force-push) scan the curated tip snapshot. Deduplicated by blob
-    id. This is the whole gate — no server-side CI — paired with the structural
-    rules in SPEC §14.9."""
+    id. CI only ever sees the tree at the end of the push."""
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for line in stdin.splitlines():
