@@ -74,7 +74,10 @@ describe('parseGoogleCard', () => {
   });
 });
 
-const page = (text: string) => `<html><body><div>${text}</div><script>var x="Flight status"</script></body></html>`;
+// Text no reader sees, in the middle of the card, where it would spoil the departure time.
+const HIDDEN = '<style>.gate{}</style><script>var gate="B7"</script><template><b>Gate B7</b></template>';
+const page = (text: string) =>
+  `<html><body><div>${text.replace('Departed ', `Departed ${HIDDEN}`)}</div><script>var x="Flight status"</script></body></html>`;
 const response = (body: string, headers: Record<string, string> = {}) =>
   ({ ok: true, status: 200, headers: new Headers(headers), text: async () => body }) as unknown as Response;
 

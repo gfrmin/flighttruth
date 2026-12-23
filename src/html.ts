@@ -16,5 +16,5 @@ export const findAll = (root: ParentNode, selector: string): Element[] =>
 /** All the text inside an element; '' when there is no element. */
 export const textOf = (el?: Element): string => (el ? textContent(el) : '');
 
-/** The same without what is inside scripts and styles. */
+/** The same without what is inside scripts, styles or templates. */
 export const visibleTextOf = (el?: Element): string => (el ? innerText(el) : '');
