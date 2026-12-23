@@ -484,6 +484,12 @@ def gather_prepush(stdin: str, url: str) -> list[tuple[str, bytes]]:
     pushed = [i for i in ids if i.strip("0")]  # zeros: a branch is being deleted
     if not pushed:
         return []
+    if not all(map(_rev_exists, pushed)):  # git rev-list names nothing for these
+        sys.stderr.write(
+            "pii_check: this push has something that is not a commit (a tag on a file or a "
+            "folder), and the guard reads only commits. It is refused.\n"
+        )
+        raise SystemExit(2)
     # An end that this clone never saw is left out, so more is read, not less.
     return gather_commits([*pushed, "--not", *filter(_rev_exists, _branch_ends(url))])
 

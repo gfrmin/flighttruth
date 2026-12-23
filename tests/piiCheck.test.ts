@@ -298,6 +298,20 @@ describe('the push hook', () => {
     }
   });
 
+  it('refuses a tag on a file or a folder, which no commit names', () => {
+    writeFileSync(join(work, 'loose.txt'), leak);
+    git('tag', 'file', git('hash-object', '-w', 'loose.txt'));
+    git('tag', '-a', '-m', 'a file', 'note', 'file');
+    git('tag', 'folder', git('rev-parse', 'HEAD^{tree}'));
+    git('tag', '-a', '-m', 'a commit', 'good', 'HEAD');
+    for (const tag of ['file', 'note', 'folder']) {
+      const { status, out } = push('origin', `refs/tags/${tag}`);
+      expect(status).not.toBe(0);
+      expect(out).toContain('not a commit');
+    }
+    expect(push('origin', 'refs/tags/good')).toMatchObject({ status: 0 });
+  });
+
   it('lets a forced push go over a commit this clone never saw', () => {
     git('clone', '--quiet', '../remote.git', '../other');
     git('-C', '../other', 'commit', '--quiet', '--allow-empty', '-m', 'theirs');
