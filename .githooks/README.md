@@ -41,6 +41,11 @@ never turned the hooks on. It does not replace them:
 - it runs after the push, when the content is already public;
 - it reads the tree as it is at the end, not each commit on the way there.
 
+The push hook reads each pushed commit only when the branch is already on the remote,
+and even then not what a merge commit alone changes. For a new branch or a forced push
+it too reads only the files at the end. A value that was added and later removed there
+is caught by the commit hook or not at all.
+
 ## Provenance
 
 `pii_check.py` here is this repo's own source: change it in this repo. It began as
