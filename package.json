@@ -11,8 +11,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "cheerio": "^1.0.0",
+    "css-select": "^7.0.0",
+    "domutils": "^4.1.2",
     "express": "^4.19.2",
+    "parse5": "^8.1.1",
+    "parse5-htmlparser2-tree-adapter": "^8.0.2",
     "playwright-core": "^1.60.0"
   },
   "devDependencies": {
@@ -22,7 +25,7 @@
     "supertest": "^7.0.0",
     "tsx": "^4.16.2",
     "typescript": "^5.5.4",
-    "vitest": "^2.0.5"
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=24"

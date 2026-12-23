@@ -1,5 +1,5 @@
-import * as cheerio from 'cheerio';
 import { airportTimezone } from '../airports.js';
+import { findAll, parsePage, visibleTextOf } from '../html.js';
 import { localToUtc } from '../time.js';
 import type { FieldName, FieldValue, FlightQuery, SourceFetcher, SourceResult } from '../types.js';
 
@@ -141,9 +141,8 @@ export function makeGoogleSerpSource(apiKey: string, zone: string, fetchImpl: ty
         if (brdError) return fail(`Bright Data: ${brdError}`);
         if (!res.ok) return fail(`HTTP ${res.status}`);
 
-        const $ = cheerio.load(await res.text());
-        $('script, style').remove();
-        const card = parseGoogleCard($('body').text().replace(/\s+/g, ' '), query.date);
+        const [body] = findAll(parsePage(await res.text()), 'body');
+        const card = parseGoogleCard(visibleTextOf(body).replace(/\s+/g, ' '), query.date);
         if (!card) return fail('no flight card on the results page');
         if (card.departure.date !== query.date) return fail(`card shows the ${card.departure.date} flight`);
         return { source: 'googleSerp', fetchedAt, fields: extractGoogleFields(card) };

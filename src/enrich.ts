@@ -1,6 +1,6 @@
-import * as cheerio from 'cheerio';
 import { flightNumberToIcaoCallsign } from './airlineCodes.js';
 import { airportTimezone } from './airports.js';
+import { findAll, parsePage, textOf, type Element } from './html.js';
 
 // Extras beyond "where is my flight": how this flight has run on recent days, and what the
 // assigned plane has been doing (its inbound flight decides whether ours can leave on time).
@@ -28,25 +28,26 @@ const cellIso = (ts: string | undefined): string | null => {
 };
 
 export function parseFr24Table(html: string): Fr24Row[] {
-  const $ = cheerio.load(html);
-  return $('#tbl-datatable tr[class*="data-row"]').toArray().map((row) => {
-    const $row = $(row);
-    const desk = $row.find('td.hidden-xs.hidden-sm');
-    const airports = desk.find('a[href^="/data/airports/"]');
-    const code = (i: number) => airports.eq(i).text().replace(/[()]/g, '').trim() || null;
-    const timed = desk.filter((_, el) => $(el).is('[data-timestamp]') && !$(el).is('[data-time-format]') && !$(el).is('[data-prefix]'));
-    const statusCell = desk.filter((_, el) => /^(Landed|Estimated|Scheduled|Diverted|Cancell?ed|Unknown)/.test($(el).text().trim())).first();
-    const statusText = statusCell.text().replace(/\s+/g, ' ').trim();
+  return findAll(parsePage(html), '#tbl-datatable tr[class*="data-row"]').map((row) => {
+    const desk = 'td.hidden-xs.hidden-sm';
+    const links = (kind: string) => findAll(row, `${desk} a[href^="/data/${kind}/"]`);
+    const airports = links('airports');
+    const bare = (link?: Element) => textOf(link).replace(/[()]/g, '').trim() || null;
+    const timed = findAll(row, `${desk}[data-timestamp]:not([data-time-format]):not([data-prefix])`);
+    const timeOf = (cell?: Element) => cellIso(cell?.attribs['data-timestamp']);
+    const statusCell = findAll(row, desk)
+      .find((cell) => /^(Landed|Estimated|Scheduled|Diverted|Cancell?ed|Unknown)/.test(textOf(cell).trim()));
+    const statusText = textOf(statusCell).replace(/\s+/g, ' ').trim();
     return {
-      flight: desk.find('a[href^="/data/flights/"]').first().text().trim() || null,
-      tail: desk.find('a[href^="/data/aircraft/"]').first().text().replace(/[()]/g, '').trim() || null,
-      origin: code(0),
-      destination: code(1),
-      std: cellIso(timed.eq(0).attr('data-timestamp')),
-      atd: cellIso(timed.eq(1).attr('data-timestamp')),
-      sta: cellIso(timed.eq(2).attr('data-timestamp')),
+      flight: textOf(links('flights')[0]).trim() || null,
+      tail: bare(links('aircraft')[0]),
+      origin: bare(airports[0]),
+      destination: bare(airports[1]),
+      std: timeOf(timed[0]),
+      atd: timeOf(timed[1]),
+      sta: timeOf(timed[2]),
       status: statusText.split(' ')[0] || null,
-      statusTime: cellIso(statusCell.attr('data-timestamp')),
+      statusTime: timeOf(statusCell),
       estimateIsDeparture: /^Estimated dep/.test(statusText),
     };
   });

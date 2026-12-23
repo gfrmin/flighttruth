@@ -6,7 +6,7 @@
 // ~2,100 airlines with their current codes. IATA codes get reassigned, so a few are listed for
 // two airlines; the one with the bigger fleet wins.
 import { writeFileSync } from 'node:fs';
-import * as cheerio from 'cheerio';
+import { findAll, parsePage } from '../src/html.js';
 import { scrapeHtml } from '../src/scrape.js';
 
 interface Fr24Airline {
@@ -16,7 +16,7 @@ interface Fr24Airline {
 }
 
 const html = await scrapeHtml('https://www.flightradar24.com/data/airlines');
-const airlines: Fr24Airline[] = JSON.parse(cheerio.load(html)('#app').attr('data-page') ?? '{}')?.props?.airlines ?? [];
+const airlines: Fr24Airline[] = JSON.parse(findAll(parsePage(html), '#app')[0]?.attribs['data-page'] ?? '{}')?.props?.airlines ?? [];
 if (airlines.length === 0) throw new Error('no airline list on the page');
 
 const table = Object.fromEntries(
