@@ -32,10 +32,12 @@ so prefer a `pii-path-allow.txt` entry when the issue is only a path shape.
 
 ## Provenance
 
-`pii_check.py` is copied **verbatim** from `life-agent/.githooks/pii_check.py` so
-the two stay diffable — improve it there and re-copy, rather than editing here.
-Only the two `.txt` allowlists are repo-specific; the private denylist is shared
-across repos via `$LIFE_AGENT_KB`, so one list protects all of them.
+`pii_check.py` here is this repo's own source: change it in this repo. It began as
+a copy of the guard in [life-agent](https://github.com/gfrmin/life-agent), but the
+two have since gone separate ways (each has rules the other lacks), so do not copy
+that file over this one. The two `.txt` allowlists are this repo's too. The private
+denylist is shared across repos via `$LIFE_AGENT_KB`, so one list protects all of
+them.
 
 ## What's tuned for this repo
 
