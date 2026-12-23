@@ -20,9 +20,6 @@
 # Regex literals in code (`/cancel/i`), which the path heuristic can't tell from paths.
 /cancel
 /divert
-# Route examples in the guard's own README (copied from the repo it came from).
-/entries
-/feeds
 
 # --- system roots ----------------------------------------------------------
 /tmp
