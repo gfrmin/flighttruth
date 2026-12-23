@@ -16,13 +16,14 @@ nothing about who looked them up.
 
 The PII guard in `.githooks/` blocks commits and pushes that look like personal data. Turn it on
 once per clone with `git config core.hooksPath .githooks`. CI runs its shape checks too.
+Neither reads commit messages.
 
 Maintainers keep design notes and their own deployment config outside this repo. If a
 `CLAUDE.local.md` exists (it's gitignored), read it to find where those live.
 
 ## Running
 
-- `npm test` (vitest), `npx tsc --noEmit -p .`
+- `npm test` (vitest; needs `python3` and `git` for the guard's tests), `npx tsc --noEmit -p .`
 - `npm start` serves on `127.0.0.1:3000`. `HOST` and `PORT` change that (see `.env.example`).
 - `public/` is served from disk, so UI changes need no restart.
 - Scraped sites change their markup. Fixtures in `tests/fixtures/` are captured live, then trimmed.
