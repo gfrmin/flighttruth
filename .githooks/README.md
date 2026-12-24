@@ -66,7 +66,7 @@ Nothing reads file names or commit messages.
 ## Provenance
 
 `pii_check.py` here is this repo's own source: change it in this repo. It began as
-a copy of the guard in [life-agent](https://github.com/gfrmin/life-agent), but is no
+a copy of the guard in life-agent (a private repo), but is no
 longer the same, so do not copy that file over this one. The two `.txt` allowlists are
 this repo's too. The private denylist is shared across repos via `$LIFE_AGENT_KB`, so one
 list protects all of them.
